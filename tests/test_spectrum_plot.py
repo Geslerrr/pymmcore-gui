@@ -155,39 +155,48 @@ def test_cursor_off_by_default(preview: SpectrumPlotPreview) -> None:
     assert preview._cursor is None
 
 
-def test_cursor_shows_crosshair_at_nearest_data_point(
-    preview: SpectrumPlotPreview,
-) -> None:
-    data = np.arange(50, dtype=float)[None, :] ** 2  # y = x**2, pixels 0..49
-    preview.append(data)
+def _peak(center: float, height: float = 1000.0) -> np.ndarray:
+    """One-row frame, pixels 0..199, with a parabolic peak at `center`."""
+    x = np.arange(200, dtype=float)
+    return np.maximum(height - (x - center) ** 2, 0)[None, :]
+
+
+def test_cursor_snaps_to_peak_and_follows_it(preview: SpectrumPlotPreview) -> None:
+    preview.append(_peak(100))
     preview._cursor_box.setChecked(True)
-    _hover(preview, 10.3, 106)  # just off the point (10, 100)
+    _hover(preview, 102, 996)  # on the line, just beside the top of the peak
 
     assert preview._cursor is not None
     (sel,) = preview._cursor.selections
-    assert sel.annotation.xy == (10, 100)  # snapped to a real data point
-    assert sel.annotation.get_text() == "x = 10 px\ny = 100.0"
-    vline, hline = sel.extras[-2:]
-    assert list(vline.get_xdata()) == [10, 10]
-    assert list(hline.get_ydata()) == [100, 100]
+    vline, hline, readout = sel.extras[-3:]
+    # snapped to the highest point nearby: the top of the peak
+    assert list(vline.get_xdata()) == [100, 100]
+    assert list(hline.get_ydata()) == [1000, 1000]
+    assert readout.get_text() == "x =    100 px\ny =    1000.0"
     # the crosshair spans the whole plot (axes coordinates 0..1)
     assert list(vline.get_ydata()) == [0, 1]
     assert list(hline.get_xdata()) == [0, 1]
+    # mplcursors' own label (which moves with the point) is hidden
+    assert not sel.annotation.get_visible()
 
     # the crosshair doesn't stretch the auto-scaled X range past the data
     preview.canvas.draw()
-    assert preview.axes.get_xlim()[0] > -5
+    assert preview.axes.get_xlim()[0] > -15
 
-    # a new frame updates the shown value at the same x
-    preview.append(data * 2)
-    assert sel.annotation.xy == (10, 200)
-    assert list(hline.get_ydata()) == [200, 200]
+    # the peak drifts and grows in the next frame: the cursor stays on top of it,
+    # and the readout box stays in the same corner
+    preview.append(_peak(102, height=1500))
+    assert list(vline.get_xdata()) == [102, 102]
+    assert list(hline.get_ydata()) == [1500, 1500]
+    assert readout.get_position() == (0.02, 0.97)
+    assert readout.get_transform() == preview.axes.transAxes
 
-    # unticking removes the cursor and its crosshair
+    # unticking removes the cursor, its crosshair and the readout
     preview._cursor_box.setChecked(False)
     assert preview._cursor is None
     assert vline not in preview.axes.lines
     assert hline not in preview.axes.lines
+    assert readout not in preview.axes.texts
 
 
 def test_x_unit_follows_calibration(preview: SpectrumPlotPreview) -> None:

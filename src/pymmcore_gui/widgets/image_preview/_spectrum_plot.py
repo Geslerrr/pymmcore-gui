@@ -190,9 +190,13 @@ class SpectrumPlotPreview(ImagePreviewBase):
             self._cursor = None
         self._redraw()
 
+    # The cursor snaps to the highest data point within this many screen pixels
+    # (left/right) of the mouse, so it sits on a peak instead of beside it.
+    CURSOR_WINDOW_PX = 10
+
     def _on_cursor_add(self, sel: mplcursors.Selection) -> None:
-        """Snap a new selection to the nearest data point and draw the crosshair."""
-        point = self._nearest_point(float(sel.target[0]))
+        """Snap a new selection to the nearby peak; draw crosshair and readout."""
+        point = self._peak_near(float(sel.target[0]))
         if point is None:
             return
         # Created at the data point itself: matplotlib counts these lines as data
@@ -200,36 +204,64 @@ class SpectrumPlotPreview(ImagePreviewBase):
         x, y = point
         sel.extras.append(self.axes.axvline(x, color=COLOR, lw=0.8, ls="--"))
         sel.extras.append(self.axes.axhline(y, color=COLOR, lw=0.8, ls="--"))
+        # The readout sits in a fixed corner with a fixed-width font, so it doesn't
+        # jump around while frames arrive. mplcursors' own label is hidden.
+        sel.extras.append(
+            self.axes.text(
+                0.02,
+                0.97,
+                "",
+                transform=self.axes.transAxes,
+                ha="left",
+                va="top",
+                family="monospace",
+                color=COLOR,
+                bbox={
+                    "boxstyle": "round",
+                    "facecolor": "xkcd:dark grey",
+                    "edgecolor": COLOR,
+                    "alpha": 0.9,
+                },
+            )
+        )
+        sel.annotation.set_visible(False)
         self._place_selection(sel, x)
 
     def _refresh_cursor(self) -> None:
-        """Keep a shown cursor on the same x, with the new frame's y value."""
+        """On a new frame, move a shown cursor onto the peak near its last x."""
         if self._cursor is None:
             return
         for sel in self._cursor.selections:
             self._place_selection(sel, sel.annotation.xy[0])
 
-    def _nearest_point(self, x_target: float) -> tuple[float, float] | None:
-        """Return the real data point whose x is closest to `x_target`."""
+    def _peak_near(self, x_target: float) -> tuple[float, float] | None:
+        """Return the highest data point within CURSOR_WINDOW_PX of `x_target`."""
         xs, ys = (np.asarray(v, dtype=float) for v in self._line.get_data())
         if xs.size == 0:
             return None
-        i = int(np.argmin(np.abs(xs - x_target)))
+        # compare in screen pixels (y=1 is valid on both linear and log axes)
+        to_screen = self.axes.transData.transform
+        screen_x = to_screen(np.column_stack([xs, np.ones_like(xs)]))[:, 0]
+        target_x = to_screen((x_target, 1.0))[0]
+        near = np.flatnonzero(np.abs(screen_x - target_x) <= self.CURSOR_WINDOW_PX)
+        if near.size == 0:  # zoomed far in: just take the closest point
+            near = np.array([int(np.argmin(np.abs(xs - x_target)))])
+        i = int(near[np.argmax(np.nan_to_num(ys[near], nan=-np.inf))])
         return float(xs[i]), float(ys[i])
 
     def _place_selection(self, sel: mplcursors.Selection, x_target: float) -> None:
-        point = self._nearest_point(x_target)
-        if point is None or len(sel.extras) < 2:
+        point = self._peak_near(x_target)
+        if point is None or len(sel.extras) < 3:
             return
         x, y = point
-        sel.annotation.xy = (x, y)
-        vline, hline = sel.extras[-2:]
+        sel.annotation.xy = (x, y)  # remembers the x for the next frame
+        vline, hline, readout = sel.extras[-3:]
         vline.set_xdata([x, x])
         hline.set_ydata([y, y])
         if self.axes.get_xlabel().startswith("Wavelength"):
-            sel.annotation.set_text(f"x = {x:.2f} nm\ny = {y:.1f}")
+            readout.set_text(f"x = {x:9.2f} nm\ny = {y:9.1f}")
         else:
-            sel.annotation.set_text(f"x = {x:.0f} px\ny = {y:.1f}")
+            readout.set_text(f"x = {x:6.0f} px\ny = {y:9.1f}")
 
     # ----------------------- axis range controls -----------------------
 
