@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import matplotlib as mpl
 mpl.use('Qt5Agg')
@@ -29,6 +30,31 @@ mpl.rcParams['text.color'] = COLOR
 mpl.rcParams['axes.labelcolor'] = COLOR
 mpl.rcParams['xtick.color'] = COLOR
 mpl.rcParams['ytick.color'] = COLOR
+
+# Colors of the locked cursors (one per slot, at most 5 locked cursors)
+LOCK_COLORS = (
+    "xkcd:orange",
+    "xkcd:bright green",
+    "xkcd:hot pink",
+    "xkcd:yellow",
+    "xkcd:lavender",
+)
+
+
+@dataclass
+class _LockedCursor:
+    """A cursor fixed at one x position; its y follows the live signal."""
+
+    x: float
+    slot: int  # 0..4: picks the color and the readout box position
+    vline: Any  # matplotlib Line2D
+    hline: Any  # matplotlib Line2D
+    label: Any  # matplotlib Annotation (the colored readout box)
+
+    def remove(self) -> None:
+        for artist in (self.vline, self.hline, self.label):
+            artist.remove()
+
 
 class SpectrumPlotPreview(ImagePreviewBase):
     """Live line plot preview for a one-row camera such as a spectrometer."""
@@ -92,6 +118,10 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._cursor_box = QCheckBox("Cursor", self)
         self._cursor_box.toggled.connect(self._on_cursor_toggled)
         rows[0].addWidget(self._cursor_box)
+        # Right-click with the cursor on locks it at that x (up to 5, each with its
+        # own color); right-click next to a locked one or on its box removes it.
+        self._locked: list[_LockedCursor] = []
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
 
         # Log scale for the intensity axis (Y row)
         self._log_y = QCheckBox("Log Y", self)
@@ -188,7 +218,94 @@ class SpectrumPlotPreview(ImagePreviewBase):
         elif not on and self._cursor is not None:
             self._cursor.remove()  # also removes the crosshair lines
             self._cursor = None
+            for locked in self._locked:  # locked cursors go with it
+                locked.remove()
+            self._locked.clear()
         self._redraw()
+
+    # ---------------------------- locked cursors ----------------------------
+
+    MAX_LOCKED = len(LOCK_COLORS)
+    # A right-click this close (screen pixels, left/right) to a locked cursor's
+    # vertical line removes it.
+    UNLOCK_RADIUS_PX = 10
+
+    def _on_canvas_click(self, event: Any) -> None:
+        """Right-click: remove the locked cursor clicked on, or lock a new one."""
+        if event.button != 3 or self._cursor is None:
+            return
+        for locked in self._locked:  # on a readout box
+            if locked.label.contains(event)[0]:
+                self._unlock(locked)
+                return
+        if event.inaxes is not self.axes or event.xdata is None:
+            return
+        for locked in self._locked:  # right next to its vertical line
+            line_x = self.axes.transData.transform((locked.x, 1.0))[0]
+            if abs(line_x - event.x) <= self.UNLOCK_RADIUS_PX:
+                self._unlock(locked)
+                return
+        if len(self._locked) >= self.MAX_LOCKED:
+            return
+        # Lock where the hover cursor is shown (it sits on the nearby peak)
+        if self._cursor.selections:
+            x_target = float(self._cursor.selections[-1].annotation.xy[0])
+        else:
+            x_target = float(event.xdata)
+        point = self._peak_near(x_target)
+        if point is not None:
+            self._lock(point)
+        self._redraw()
+
+    def _lock(self, point: tuple[float, float]) -> None:
+        used = {locked.slot for locked in self._locked}
+        slot = min(set(range(self.MAX_LOCKED)) - used)
+        color = LOCK_COLORS[slot]
+        x, y = point
+        # Created at the data point: autoscaling counts these lines as data.
+        vline = self.axes.axvline(x, color=color, lw=1.0, ls="--")
+        hline = self.axes.axhline(y, color=color, lw=1.0, ls="--")
+        # Readout boxes stack in the top-right corner, one row per slot.
+        label = self.axes.annotate(
+            "",
+            xy=(0.98, 0.97),
+            xycoords="axes fraction",
+            xytext=(0, -22 * slot),
+            textcoords="offset points",
+            ha="right",
+            va="top",
+            family="monospace",
+            color=color,
+            bbox={
+                "boxstyle": "round",
+                "facecolor": "xkcd:dark grey",
+                "edgecolor": color,
+                "alpha": 0.9,
+            },
+        )
+        locked = _LockedCursor(x=x, slot=slot, vline=vline, hline=hline, label=label)
+        self._locked.append(locked)
+        self._update_locked(locked)
+
+    def _unlock(self, locked: _LockedCursor) -> None:
+        locked.remove()
+        self._locked.remove(locked)
+        self._redraw()
+
+    def _update_locked(self, locked: _LockedCursor) -> None:
+        """Read the signal at the locked x (x stays fixed, y follows the data)."""
+        xs, ys = (np.asarray(v, dtype=float) for v in self._line.get_data())
+        if xs.size == 0:
+            return
+        i = int(np.argmin(np.abs(xs - locked.x)))
+        y = float(ys[i])
+        locked.vline.set_xdata([locked.x, locked.x])
+        locked.hline.set_ydata([y, y])
+        n = locked.slot + 1
+        if self.axes.get_xlabel().startswith("Wavelength"):
+            locked.label.set_text(f"{n}: x = {locked.x:9.2f} nm  y = {y:9.1f}")
+        else:
+            locked.label.set_text(f"{n}: x = {locked.x:6.0f} px  y = {y:9.1f}")
 
     # The cursor snaps to the highest data point within this many screen pixels
     # (left/right) of the mouse, so it sits on a peak instead of beside it.
@@ -228,7 +345,9 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._place_selection(sel, x)
 
     def _refresh_cursor(self) -> None:
-        """On a new frame, move a shown cursor onto the peak near its last x."""
+        """On a new frame: update locked cursors, keep the hover one on its peak."""
+        for locked in self._locked:
+            self._update_locked(locked)
         if self._cursor is None:
             return
         for sel in self._cursor.selections:

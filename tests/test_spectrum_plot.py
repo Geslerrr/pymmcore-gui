@@ -199,6 +199,87 @@ def test_cursor_snaps_to_peak_and_follows_it(preview: SpectrumPlotPreview) -> No
     assert readout not in preview.axes.texts
 
 
+def _right_click(preview: SpectrumPlotPreview, px: float, py: float) -> None:
+    """Simulate a right-click at screen pixel (px, py)."""
+    event = MouseEvent("button_press_event", preview.canvas, px, py, button=3)
+    preview.canvas.callbacks.process("button_press_event", event)
+
+
+def _right_click_data(preview: SpectrumPlotPreview, x: float, y: float) -> None:
+    preview.canvas.draw()
+    _right_click(preview, *preview.axes.transData.transform((x, y)))
+
+
+def test_right_click_locks_cursor_at_x(preview: SpectrumPlotPreview) -> None:
+    preview.append(_peak(100))
+    preview._cursor_box.setChecked(True)
+    _hover(preview, 102, 996)
+    _right_click_data(preview, 102, 996)
+
+    (locked,) = preview._locked
+    assert locked.x == 100  # locked where the hover cursor was (on the peak)
+    assert locked.vline.get_color() == locked.label.get_color()  # same color
+    assert locked.label.get_text() == "1: x =    100 px  y =    1000.0"
+
+    # the peak moves away: x stays locked, y follows the signal at that x
+    preview.append(_peak(110))
+    assert list(locked.vline.get_xdata()) == [100, 100]
+    assert list(locked.hline.get_ydata()) == [900, 900]
+    assert locked.label.get_text() == "1: x =    100 px  y =     900.0"
+
+
+def test_at_most_five_locked_cursors_each_own_color(
+    preview: SpectrumPlotPreview,
+) -> None:
+    preview.append(_peak(100))
+    preview._cursor_box.setChecked(True)
+    for x in (20, 50, 80, 120, 150, 180):  # 6 right-clicks, far apart
+        _right_click_data(preview, x, 0)
+    assert len(preview._locked) == 5
+    colors = [locked.vline.get_color() for locked in preview._locked]
+    assert len(set(colors)) == 5
+
+
+def test_right_click_next_to_line_or_on_box_removes(
+    preview: SpectrumPlotPreview,
+) -> None:
+    preview.append(_peak(100))
+    preview._cursor_box.setChecked(True)
+    _right_click_data(preview, 40, 0)
+    _right_click_data(preview, 160, 0)
+    first, second = preview._locked
+    first_vline, first_label = first.vline, first.label
+
+    # right-click just beside the first cursor's line removes it
+    preview.canvas.draw()
+    px, py = preview.axes.transData.transform((first.x, 500))
+    _right_click(preview, px + 4, py)
+    assert preview._locked == [second]
+    assert first_vline not in preview.axes.lines
+    assert first_label not in preview.axes.texts
+
+    # right-click on the second cursor's readout box removes it
+    preview.canvas.draw()
+    box = second.label.get_window_extent()
+    _right_click(preview, (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+    assert preview._locked == []
+
+
+def test_locked_cursors_need_cursor_on_and_go_with_it(
+    preview: SpectrumPlotPreview,
+) -> None:
+    preview.append(_peak(100))
+    _right_click_data(preview, 50, 0)  # Cursor unticked: nothing happens
+    assert preview._locked == []
+
+    preview._cursor_box.setChecked(True)
+    _right_click_data(preview, 50, 0)
+    (locked,) = preview._locked
+    preview._cursor_box.setChecked(False)
+    assert preview._locked == []
+    assert locked.vline not in preview.axes.lines
+
+
 def test_x_unit_follows_calibration(preview: SpectrumPlotPreview) -> None:
     preview.append(DIM)  # 50 pixels: no calibration applies
     assert preview._x_min.suffix() == " px"
