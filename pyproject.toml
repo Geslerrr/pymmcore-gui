@@ -38,6 +38,7 @@ classifiers = [
 dependencies = [
     "h5py>=3.11",
     "matplotlib>=3.8",
+    "mplcursors>=0.7.1",
     "ndv[vispy]>=0.5.0rc4",
     "numpy>=2.2.6",
     "ome-writers[tensorstore,tifffile]>=0.3.0",

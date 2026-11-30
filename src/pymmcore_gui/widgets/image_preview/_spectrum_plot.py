@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import matplotlib as mpl
 mpl.use('Qt5Agg')
+import mplcursors  # type: ignore[import-untyped]
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from pymmcore_gui._qt.QtWidgets import (
+    QCheckBox,
+    QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -52,13 +56,53 @@ class SpectrumPlotPreview(ImagePreviewBase):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.canvas)
-        controls = QHBoxLayout()
-        controls.addStretch()
+        # Axis range controls, one row per axis (X above Y): "Auto" follows the
+        # data; unticked, the min/max boxes set the visible range and new frames
+        # no longer rescale that axis.
+        self._auto_x = QCheckBox("Auto X", self)
+        self._x_min, self._x_max = self._make_range_pair()
+        self._auto_y = QCheckBox("Auto Y", self)
+        self._y_min, self._y_max = self._make_range_pair()
+        rows = []
+        for auto, lo, hi in (
+            (self._auto_x, self._x_min, self._x_max),
+            (self._auto_y, self._y_min, self._y_max),
+        ):
+            auto.setChecked(True)
+            lo.setEnabled(False)
+            hi.setEnabled(False)
+            row = QHBoxLayout()
+            row.addWidget(auto)
+            row.addWidget(lo)
+            row.addWidget(QLabel("to", self))
+            row.addWidget(hi)
+            row.addStretch()
+            rows.append(row)
+            layout.addLayout(row)
+        self._auto_x.toggled.connect(lambda on: self._on_auto_toggled("x", on))
+        self._auto_y.toggled.connect(lambda on: self._on_auto_toggled("y", on))
+        for box in (self._x_min, self._x_max, self._y_min, self._y_max):
+            box.valueChanged.connect(self._on_range_edited)
+        self._set_x_unit(calibrated=False)
+
+        # Data-reading cursor (right end of the X row): when ticked, hovering the
+        # plot shows a crosshair over the whole plot at the nearest data point,
+        # with its x/y values.
+        self._cursor: mplcursors.Cursor | None = None
+        self._cursor_box = QCheckBox("Cursor", self)
+        self._cursor_box.toggled.connect(self._on_cursor_toggled)
+        rows[0].addWidget(self._cursor_box)
+
+        # Log scale for the intensity axis (Y row)
+        self._log_y = QCheckBox("Log Y", self)
+        self._log_y.toggled.connect(self._on_log_toggled)
+        rows[1].addWidget(self._log_y)
+
+        # Save button at the right end of the Y row
         self._save_button = QPushButton("Save spectrum…", self)
         self._save_button.setEnabled(False)
         self._save_button.clicked.connect(self._save_spectrum)
-        controls.addWidget(self._save_button)
-        layout.addLayout(controls)
+        rows[1].addWidget(self._save_button)
 
     def append(self, data: np.ndarray) -> None:
         """Plot the intensity values from one CCD row."""
@@ -73,9 +117,186 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._save_button.setEnabled(True)
         calibrated = self._wavelengths is not None and self._wavelengths.size == row.size
         self.axes.set_xlabel("Wavelength (nm)" if calibrated else "Pixel")
+        self._set_x_unit(calibrated)
+        self._refresh_cursor()  # before relim, so old crosshairs can't skew scaling
         self.axes.relim()
-        self.axes.autoscale_view()
-        self.canvas.draw_idle()
+        self.axes.autoscale_view(scalex=self._auto_x.isChecked(), scaley=False)
+        if self._auto_y.isChecked():
+            self._auto_scale_y()
+        self._apply_manual_limits()
+        self._redraw()
+
+    # Auto Y: keep the Y range while the data maximum sits within this band of the
+    # visible range; otherwise rescale so the maximum lands at Y_TARGET.
+    Y_HOLD_BAND = (0.50, 0.95)
+    Y_TARGET = 0.75
+
+    def _auto_scale_y(self, force: bool = False) -> None:
+        """Hold the Y range, or rescale so the data maximum sits at 75% of it.
+
+        The range is held while the data maximum is between 50% and 95% of the
+        visible Y range (and the data minimum is still visible). Otherwise the
+        bottom goes just below the data minimum and the top is placed so the
+        maximum is at 75%. With Log Y on, the fractions are taken on the log axis.
+        """
+        ys = np.asarray(self._line.get_ydata(), dtype=float)
+        ys = ys[np.isfinite(ys)]
+        log = self._log_y.isChecked()
+        if log:
+            ys = ys[ys > 0]  # zero and negative values can't be shown on a log axis
+        if ys.size == 0:
+            return
+        to_axis = np.log10 if log else (lambda v: v)
+        lo, hi = to_axis(ys.min()), to_axis(ys.max())
+
+        bottom, top = self.axes.get_ylim()
+        if not force and (not log or bottom > 0):
+            b, t = to_axis(bottom), to_axis(top)
+            if t > b:
+                frac = (hi - b) / (t - b)
+                low, high = self.Y_HOLD_BAND
+                if lo >= b and low <= frac <= high:
+                    return  # hold the current range
+
+        span = (hi - lo) or (1.0 if log else (abs(hi) or 1.0))  # flat data
+        new_b = lo - 0.05 * span  # small gap under the minimum
+        new_t = new_b + (hi - new_b) / self.Y_TARGET
+        if log:
+            new_b, new_t = 10.0**new_b, 10.0**new_t
+        self.axes.set_ylim(new_b, new_t)
+
+    def _on_log_toggled(self, on: bool) -> None:
+        self.axes.set_yscale("log" if on else "linear")
+        if self._auto_y.isChecked():
+            self._auto_scale_y(force=True)
+        else:
+            self._apply_manual_limits()
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.canvas.draw_idle()  # type: ignore[no-untyped-call]
+
+    # ------------------------- data-reading cursor -------------------------
+
+    def _on_cursor_toggled(self, on: bool) -> None:
+        if on and self._cursor is None:
+            cursor = mplcursors.cursor(
+                self._line, hover=mplcursors.HoverMode.Transient
+            )
+            cursor.connect("add", self._on_cursor_add)
+            self._cursor = cursor
+        elif not on and self._cursor is not None:
+            self._cursor.remove()  # also removes the crosshair lines
+            self._cursor = None
+        self._redraw()
+
+    def _on_cursor_add(self, sel: mplcursors.Selection) -> None:
+        """Snap a new selection to the nearest data point and draw the crosshair."""
+        point = self._nearest_point(float(sel.target[0]))
+        if point is None:
+            return
+        # Created at the data point itself: matplotlib counts these lines as data
+        # when autoscaling, so they must never sit outside the spectrum.
+        x, y = point
+        sel.extras.append(self.axes.axvline(x, color=COLOR, lw=0.8, ls="--"))
+        sel.extras.append(self.axes.axhline(y, color=COLOR, lw=0.8, ls="--"))
+        self._place_selection(sel, x)
+
+    def _refresh_cursor(self) -> None:
+        """Keep a shown cursor on the same x, with the new frame's y value."""
+        if self._cursor is None:
+            return
+        for sel in self._cursor.selections:
+            self._place_selection(sel, sel.annotation.xy[0])
+
+    def _nearest_point(self, x_target: float) -> tuple[float, float] | None:
+        """Return the real data point whose x is closest to `x_target`."""
+        xs, ys = (np.asarray(v, dtype=float) for v in self._line.get_data())
+        if xs.size == 0:
+            return None
+        i = int(np.argmin(np.abs(xs - x_target)))
+        return float(xs[i]), float(ys[i])
+
+    def _place_selection(self, sel: mplcursors.Selection, x_target: float) -> None:
+        point = self._nearest_point(x_target)
+        if point is None or len(sel.extras) < 2:
+            return
+        x, y = point
+        sel.annotation.xy = (x, y)
+        vline, hline = sel.extras[-2:]
+        vline.set_xdata([x, x])
+        hline.set_ydata([y, y])
+        if self.axes.get_xlabel().startswith("Wavelength"):
+            sel.annotation.set_text(f"x = {x:.2f} nm\ny = {y:.1f}")
+        else:
+            sel.annotation.set_text(f"x = {x:.0f} px\ny = {y:.1f}")
+
+    # ----------------------- axis range controls -----------------------
+
+    def _make_range_pair(self) -> tuple[QDoubleSpinBox, QDoubleSpinBox]:
+        """Create the min and max boxes for one axis."""
+        boxes = []
+        for _ in range(2):
+            box = QDoubleSpinBox(self)
+            box.setRange(-1e9, 1e9)
+            box.setDecimals(1)
+            box.setKeyboardTracking(False)  # apply when Enter is pressed
+            box.setMaximumWidth(110)  # the 1e9 range would otherwise size it wide
+            boxes.append(box)
+        return boxes[0], boxes[1]
+
+    def _range_boxes(
+        self, axis: Literal["x", "y"]
+    ) -> tuple[QDoubleSpinBox, QDoubleSpinBox]:
+        if axis == "x":
+            return self._x_min, self._x_max
+        return self._y_min, self._y_max
+
+    def _on_auto_toggled(self, axis: Literal["x", "y"], auto: bool) -> None:
+        lo, hi = self._range_boxes(axis)
+        lo.setEnabled(not auto)
+        hi.setEnabled(not auto)
+        if auto and axis == "x":
+            # Re-enable autoscaling for this axis and fit it to the data.
+            self.axes.relim()
+            self.axes.autoscale(enable=True, axis="x")
+        elif auto:
+            self._auto_scale_y(force=True)
+        else:
+            # Start from what is on screen, so the view doesn't jump.
+            limits = self.axes.get_xlim() if axis == "x" else self.axes.get_ylim()
+            self._set_spin_pair(lo, hi, limits)
+            self._apply_manual_limits()
+        self._redraw()
+
+    def _on_range_edited(self, *_: object) -> None:
+        self._apply_manual_limits()
+        self._redraw()
+
+    def _apply_manual_limits(self) -> None:
+        """Apply the min/max boxes to each axis whose Auto box is unticked."""
+        if not self._auto_x.isChecked() and self._x_min.value() < self._x_max.value():
+            self.axes.set_xlim(self._x_min.value(), self._x_max.value())
+        y_lo, y_hi = self._y_min.value(), self._y_max.value()
+        log_ok = not self._log_y.isChecked() or y_lo > 0  # log axis needs min > 0
+        if not self._auto_y.isChecked() and y_lo < y_hi and log_ok:
+            self.axes.set_ylim(y_lo, y_hi)
+        # min >= max (or min <= 0 on a log axis): ignored, the axis keeps its range
+
+    @staticmethod
+    def _set_spin_pair(
+        lo: QDoubleSpinBox, hi: QDoubleSpinBox, limits: tuple[float, float]
+    ) -> None:
+        for box, value in zip((lo, hi), limits, strict=True):
+            box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(False)
+
+    def _set_x_unit(self, calibrated: bool) -> None:
+        suffix = " nm" if calibrated else " px"
+        if self._x_min.suffix() != suffix:
+            self._x_min.setSuffix(suffix)
+            self._x_max.setSuffix(suffix)
 
     def _x_axis(self, size: int) -> np.ndarray:
         if self._wavelengths is not None and self._wavelengths.size == size:
