@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import matplotlib as mpl
+mpl.use('Qt5Agg')
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -82,19 +83,19 @@ class SpectrumPlotPreview(ImagePreviewBase):
         return np.arange(size)
 
     def _load_wavelengths(self) -> None:
-        """Read the CCS100 wavelength calibration when it is exposed as a property."""
+        """Read the CCS100 wavelength calibration from file"""
         core = self._mmc
         self._wavelengths = None
         if core is None:
             return
         try:
-            calibration_path = "wvl_cal.csv"
-            values = np.loadtxt(calibration_path, delimiter=",", max_rows=3648)
+            filename = "wvl_cal.csv"
+            script_dir = Path(__file__).parent
+            file_path = script_dir / filename
+            values = np.loadtxt(file_path, max_rows=3648)
             values = np.atleast_1d(values)
-            if values.size and np.all(np.isfinite(values)):
-                self._wavelengths = values
-        except Exception:
-            breakpoint("Problem reading csv wavelength calibration file")
+            self._wavelengths = values
+        except Exception as e:
             return
 
     def _save_spectrum(self) -> None:
