@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-
 import h5py
 import numpy as np
 
@@ -118,7 +117,7 @@ class HDF5MDAWriter:
 
                 axes_group = entry.create_group("axes")
                 pixel_axis = axes_group.create_dataset(
-                    "pixel", data=np.arange(frame_shape[-1], dtype=np.uint32)
+                    "pixel", data=np.arange(frame_shape[-1], dtype=np.uint16)
                 )
                 pixel_axis.attrs["units"] = "pixel"
                 x_coords = axes_group.create_dataset(
@@ -315,7 +314,7 @@ class HDF5PLMapWriter:
             dataset = axes.create_dataset(name, data=coords)
             dataset.attrs["units"] = "um"
         pixel = axes.create_dataset(
-            "pixel", data=np.arange(spectrum.size, dtype=np.uint32)
+            "pixel", data=np.arange(spectrum.size, dtype=np.uint16)
         )
         pixel.attrs["units"] = "pixel"
         if wavelengths is not None and wavelengths.size == spectrum.size:

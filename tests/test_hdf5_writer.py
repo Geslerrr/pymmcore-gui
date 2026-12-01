@@ -93,7 +93,7 @@ def test_hdf5_writer_stores_spectral_grid_and_stage_axes(tmp_path: Path) -> None
             [positions[row * 3].y for row in range(2)],
         )
         np.testing.assert_array_equal(
-            h5_file["entry/axes/pixel"][...], np.arange(4, dtype=np.uint32)
+            h5_file["entry/axes/pixel"][...], np.arange(4, dtype=np.uint16)
         )
         assert h5_file["entry/axes/scan_x_um"].attrs["units"] == "um"
         assert h5_file["entry/axes/scan_y_um"].attrs["units"] == "um"
