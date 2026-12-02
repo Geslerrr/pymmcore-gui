@@ -73,6 +73,9 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self.figure = Figure(facecolor=default_bg_color)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.axes = self.figure.add_subplot(111)
+        # Keep the left and bottom margins for axis labels and ticks, while using
+        # the otherwise empty space at the top and right for the spectrum itself.
+        self.figure.subplots_adjust(left = 0.95, right=0.99, top=0.985)
         self.axes.set_facecolor(default_bg_color)
         self.axes.set_xlabel("Pixel")
         self.axes.set_ylabel("Intensity")
