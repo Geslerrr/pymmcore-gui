@@ -5,11 +5,11 @@ mmcore1=CMMCorePlus.instance()
 
 print("Loading configuration")
 try:
-    create_mmgui(mm_config=r"D:\Aplikacje\MicroPLController\tests\cg_09-2026_V9_spectro.cfg")
+    create_mmgui(mm_config=r"D:\Aplikacje\MicroPLController\tests\cg_09-2026_V11_spectro.cfg")
 except Exception as e:
     print(e)
     print("Failed to load configuration, loading demo configuration")
-    create_mmgui()
+
 
 print("Devices:")
 for label in mmcore1.getLoadedDevices():

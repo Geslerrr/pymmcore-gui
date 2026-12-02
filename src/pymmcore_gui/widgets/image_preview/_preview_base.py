@@ -71,6 +71,11 @@ class ImagePreviewBase(QWidget):
         """
         raise NotImplementedError
 
+    def append_many(self, data: list[np.ndarray]) -> None:
+        """Append a batch of frames, defaulting to the newest frame only."""
+        if data:
+            self.append(data[-1])
+
     # ----------------------------
 
     def _on_exposure_changed(self, device: str, value: str) -> None:
@@ -82,11 +87,11 @@ class ImagePreviewBase(QWidget):
     def timerEvent(self, a0: QTimerEvent) -> None:
         if (core := self._mmc) and core.getRemainingImageCount() > 0:
             try:
-                latest = None
+                pending = []
                 while core.getRemainingImageCount() > 0:
-                    latest = core.popNextImage()
-                if latest is not None:
-                    self.append(latest)
+                    pending.append(core.popNextImage())
+                if pending:
+                    self.append_many(pending)
             except Exception as e:
                 warnings.warn(
                     f"Failed to get image from core: {e}", RuntimeWarning, stacklevel=2

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -10,6 +11,7 @@ import mplcursors  # type: ignore[import-untyped]
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from pymmcore_gui._settings import Settings
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -75,7 +77,10 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self.axes.set_xlabel("Pixel")
         self.axes.set_ylabel("Intensity")
         self.axes.grid(True, alpha=0.25)
-        (self._line,) = self.axes.plot([], [])
+        (self._line,) = self.axes.plot([], [], linewidth=0.7)
+        self._accumulation_number = Settings.instance().accumulation_number
+        self._spectra: deque[np.ndarray] = deque()
+        self._spectrum_sum: np.ndarray | None = None
         self._wavelengths: np.ndarray | None = None
         self._load_wavelengths()
 
@@ -135,17 +140,48 @@ class SpectrumPlotPreview(ImagePreviewBase):
         rows[1].addWidget(self._save_button)
 
     def append(self, data: np.ndarray) -> None:
-        """Plot the intensity values from one CCD row."""
-        row = np.asarray(data).squeeze()
-        if row.ndim == 0:
-            row = row.reshape(1)
-        elif row.ndim > 1:
-            row = row[0].reshape(-1)
+        """Add one CCD row to the active accumulation and update the plot."""
+        self.append_many([data])
 
-        x = self._x_axis(row.size)
-        self._line.set_data(x, row)
+    def append_many(self, data: list[np.ndarray]) -> None:
+        """Accumulate every pending CCD row, then redraw their rolling sum."""
+        configured_number = max(1, Settings.instance().accumulation_number)
+        if configured_number != self._accumulation_number:
+            self._accumulation_number = configured_number
+            self._spectra.clear()
+            self._spectrum_sum = None
+
+        for image in data:
+            row = np.asarray(image).squeeze()
+            if row.ndim == 0:
+                row = row.reshape(1)
+            elif row.ndim > 1:
+                row = row[0].reshape(-1)
+
+            row = np.asarray(row, dtype=np.float64)
+            if self._spectrum_sum is not None and row.size != self._spectrum_sum.size:
+                self._spectra.clear()
+                self._spectrum_sum = None
+            if len(self._spectra) >= self._accumulation_number:
+                expired = self._spectra.popleft()
+                if self._spectrum_sum is not None:
+                    self._spectrum_sum -= expired
+            self._spectra.append(row)
+            if self._spectrum_sum is None:
+                self._spectrum_sum = row.copy()
+            else:
+                self._spectrum_sum += row
+
+        if self._spectrum_sum is None:
+            return
+        spectrum = self._spectrum_sum
+        x = self._x_axis(spectrum.size)
+        self._line.set_data(x, spectrum)
         self._save_button.setEnabled(True)
-        calibrated = self._wavelengths is not None and self._wavelengths.size == row.size
+        calibrated = (
+            self._wavelengths is not None
+            and self._wavelengths.size == spectrum.size
+        )
         self.axes.set_xlabel("Wavelength (nm)" if calibrated else "Pixel")
         self._set_x_unit(calibrated)
         self._refresh_cursor()  # before relim, so old crosshairs can't skew scaling
@@ -155,6 +191,13 @@ class SpectrumPlotPreview(ImagePreviewBase):
             self._auto_scale_y()
         self._apply_manual_limits()
         self._redraw()
+
+    def _on_streaming_start(self) -> None:
+        """Start a fresh accumulation for each finite or continuous sequence."""
+        self._accumulation_number = max(1, Settings.instance().accumulation_number)
+        self._spectra.clear()
+        self._spectrum_sum = None
+        super()._on_streaming_start()
 
     # Auto Y: keep the Y range while the data maximum sits within this band of the
     # visible range; otherwise rescale so the maximum lands at Y_TARGET.

@@ -28,6 +28,13 @@ def snap_image(action: QCoreAction, checked: bool) -> None:
     mmc = action.mmc
     if mmc.isSequenceRunning():
         mmc.stopSequenceAcquisition()
+    if mmc.getImageHeight() == 1:
+        from pymmcore_gui._settings import Settings
+
+        count = Settings.instance().accumulation_number
+        if count > 1:
+            mmc.startSequenceAcquisition(count, 0, False)
+            return
     mmc.snapImage()
 
 

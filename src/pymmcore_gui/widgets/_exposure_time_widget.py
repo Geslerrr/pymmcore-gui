@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from pymmcore_plus import CMMCorePlus
 
+from pymmcore_gui._settings import Settings
 from pymmcore_gui._qt.QtCore import QSignalBlocker, Signal
 from pymmcore_gui._qt.QtWidgets import (
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSpinBox,
     QSizePolicy,
     QWidget,
 )
@@ -117,3 +119,48 @@ class ExposureTimeWidget(QWidget):
             value = self._mmc.getExposure()
         with QSignalBlocker(self.spin_box):
             self.set_value(value)
+
+
+class AccumulationNumberWidget(QWidget):
+    """Control the globally saved number of spectral scans to integrate."""
+
+    valueChanged = Signal(int)
+
+    def __init__(
+        self,
+        mmcore: CMMCorePlus,
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent=parent)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.label = QLabel("Number of scans", self)
+        self.spin_box = QSpinBox(self)
+        self.spin_box.setRange(1, 1_000_000)
+        self.spin_box.setSingleStep(1)
+        self.spin_box.setKeyboardTracking(False)
+        self.spin_box.setMinimumWidth(100)
+        self.spin_box.setValue(Settings.instance().accumulation_number)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+        layout.addWidget(self.label)
+        layout.addWidget(self.spin_box)
+
+        self.spin_box.valueChanged.connect(self._on_value_changed)
+
+    def get_value(self) -> int:
+        """Return the configured number of accumulations."""
+        return self.spin_box.value()
+
+    def set_value(self, value: int) -> None:
+        """Set the displayed number of accumulations."""
+        self.spin_box.setValue(value)
+
+    def _on_value_changed(self, value: int) -> None:
+        self.valueChanged.emit(value)
+        settings = Settings.instance()
+        settings.accumulation_number = value
+        settings.flush()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
 import h5py
 import numpy as np
 
@@ -221,27 +222,28 @@ class HDF5MDAWriter:
 
 
 class HDF5PLMapWriter:
-    """Write a nested Sample XY / Spectro XY spectral map to HDF5."""
+    """Append one sample-plane PL map to an HDF5 file."""
 
     def __init__(
         self,
         path: str | Path,
         *,
-        sample_x_um: np.ndarray,
-        sample_y_um: np.ndarray,
-        spectro_x_um: np.ndarray,
-        spectro_y_um: np.ndarray,
+        x_um: np.ndarray,
+        y_um: np.ndarray,
         sequence: MDASequence,
         metadata: dict[str, Any],
+        magnification: float,
+        spectro_start_um: tuple[float, float],
     ) -> None:
         self.path = Path(path)
-        self.sample_x_um = np.asarray(sample_x_um, dtype=np.float64)
-        self.sample_y_um = np.asarray(sample_y_um, dtype=np.float64)
-        self.spectro_x_um = np.asarray(spectro_x_um, dtype=np.float64)
-        self.spectro_y_um = np.asarray(spectro_y_um, dtype=np.float64)
+        self.x_um = np.asarray(x_um, dtype=np.float64)
+        self.y_um = np.asarray(y_um, dtype=np.float64)
         self.sequence = sequence
         self.metadata = metadata
+        self.magnification = float(magnification)
+        self.spectro_start_um = spectro_start_um
         self._file: h5py.File | None = None
+        self._map: h5py.Group | None = None
         self._data: h5py.Dataset | None = None
         self._valid: h5py.Dataset | None = None
         self._records: h5py.Dataset | None = None
@@ -251,14 +253,22 @@ class HDF5PLMapWriter:
         """Create map datasets using the first acquired spectrum's dtype."""
         spectrum = _spectrum_vector(first_spectrum)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        h5_file = h5py.File(self.path, "x")
+        h5_file = h5py.File(self.path, "a")
         self._file = h5_file
         self._wavelengths = wavelengths
-        entry = h5_file.create_group("entry")
-        entry.attrs["schema"] = "pymmcore-gui-mda-hdf5"
-        entry.attrs["schema_version"] = "1.0"
-        entry.attrs["status"] = "acquiring"
-        metadata_group = entry.create_group("metadata")
+        entry = h5_file.require_group("entry")
+        if "schema" not in entry.attrs:
+            entry.attrs["schema"] = "pymmcore-gui-mda-hdf5"
+        if "schema_version" not in entry.attrs:
+            entry.attrs["schema_version"] = "2.0"
+        maps = entry.require_group("maps")
+        map_number = 1
+        while f"map_{map_number:04d}" in maps:
+            map_number += 1
+        map_group = maps.create_group(f"map_{map_number:04d}")
+        self._map = map_group
+        map_group.attrs["status"] = "acquiring"
+        metadata_group = map_group.create_group("metadata")
         metadata_group.create_dataset(
             "summary_json",
             data=json.dumps(self.metadata, default=_json_default),
@@ -278,48 +288,33 @@ class HDF5PLMapWriter:
             chunks=(128,),
             dtype=h5py.string_dtype("utf-8"),
         )
-        data_group = entry.create_group("data")
-        shape = (
-            self.sample_y_um.size,
-            self.sample_x_um.size,
-            self.spectro_y_um.size,
-            self.spectro_x_um.size,
-            spectrum.size,
-        )
+        data_group = map_group.create_group("data")
+        shape = (self.y_um.size, self.x_um.size, spectrum.size)
         data = data_group.create_dataset(
             "spectra",
             shape=shape,
             dtype=spectrum.dtype,
-            chunks=(1, 1, 1, 1, spectrum.size),
+            chunks=(1, 1, spectrum.size),
             fillvalue=0,
         )
         self._data = data
-        data.attrs["axes"] = json.dumps(
-            ["sample_y", "sample_x", "spectro_y", "spectro_x", "pixel"]
-        )
+        data.attrs["axes"] = json.dumps(["y", "x", "wavelength"])
         self._valid = data_group.create_dataset(
             "valid",
             shape=shape[:-1],
             dtype=np.bool_,
-            chunks=(1, 1, 1, 1),
+            chunks=(1, 1),
             fillvalue=False,
         )
-        axes = entry.create_group("axes")
-        for name, coords in (
-            ("sample_x_um", self.sample_x_um),
-            ("sample_y_um", self.sample_y_um),
-            ("spectro_x_um", self.spectro_x_um),
-            ("spectro_y_um", self.spectro_y_um),
-        ):
+        axes = map_group.create_group("axes")
+        for name, coords in (("x_um", self.x_um), ("y_um", self.y_um)):
             dataset = axes.create_dataset(name, data=coords)
             dataset.attrs["units"] = "um"
-        pixel = axes.create_dataset(
-            "pixel", data=np.arange(spectrum.size, dtype=np.uint16)
-        )
-        pixel.attrs["units"] = "pixel"
-        if wavelengths is not None and wavelengths.size == spectrum.size:
-            wavelength_axis = axes.create_dataset("wavelength_nm", data=wavelengths)
-            wavelength_axis.attrs["units"] = "nm"
+        calibrated = wavelengths is not None and wavelengths.size == spectrum.size
+        axis_name = "wavelength_nm" if calibrated else "pixel"
+        axis_values = wavelengths if calibrated else np.arange(spectrum.size)
+        wavelength_axis = axes.create_dataset(axis_name, data=axis_values)
+        wavelength_axis.attrs["units"] = "nm" if calibrated else "pixel"
 
     def write(
         self,
@@ -335,7 +330,21 @@ class HDF5PLMapWriter:
         if self._data is None or self._valid is None or self._records is None:
             raise RuntimeError("PL map writer has not been started")
         vector = _spectrum_vector(spectrum)
-        index = (*sample_index, *spectro_index)
+        position = tuple(
+            sample_position[axis]
+            + (spectro_position[axis] - self.spectro_start_um[axis])
+            / self.magnification
+            for axis in (0, 1)
+        )
+        xi = int(np.argmin(np.abs(self.x_um - position[0])))
+        yi = int(np.argmin(np.abs(self.y_um - position[1])))
+        x_matches = np.isclose(self.x_um[xi], position[0], atol=1e-8, rtol=0)
+        y_matches = np.isclose(self.y_um[yi], position[1], atol=1e-8, rtol=0)
+        if not x_matches or not y_matches:
+            raise ValueError(
+                f"Combined sample-plane position {position} is not on the output grid"
+            )
+        index = (yi, xi)
         self._data[index] = vector
         self._valid[index] = True
         record = {
@@ -343,6 +352,7 @@ class HDF5PLMapWriter:
             "event": event,
             "sample_position_um": sample_position,
             "spectro_position_um": spectro_position,
+            "sample_plane_position_um": position,
         }
         self._records.resize((len(self._records) + 1,))
         self._records[-1] = json.dumps(record, default=_json_default)
@@ -351,13 +361,14 @@ class HDF5PLMapWriter:
         """Flush and close the map file with its final acquisition status."""
         if self._file is None:
             return
-        if "entry" in self._file:
-            self._file["entry"].attrs["status"] = status
+        if self._map is not None:
+            self._map.attrs["status"] = status
             if error:
-                self._file["entry"].attrs["error"] = error
+                self._map.attrs["error"] = error
         self._file.flush()
         self._file.close()
         self._file = None
+        self._map = None
         self._data = None
         self._valid = None
         self._records = None

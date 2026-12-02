@@ -13,6 +13,8 @@ from pymmcore_gui.widgets._pl_mapping import (
     PLMapConfig,
     PLMappingWidget,
     ScanArea,
+    _combined_sample_axes,
+    _objective_magnification,
     _PLMapWorker,
     _scan_order,
     build_mda_sequence,
@@ -39,7 +41,15 @@ def test_scan_axes_center_and_corner_include_endpoint() -> None:
     assert path[4] == (1, 0, 5.0, 18.0)
 
 
-def test_pl_map_writer_stores_nested_axes_and_parameters(tmp_path: Path) -> None:
+def test_objective_magnification_accepts_x_on_either_side() -> None:
+    core = _FakeCore()
+    core.getCurrentConfig = lambda _group: "X100 objective"  # type: ignore[method-assign]
+    assert _objective_magnification(core) == 100
+    core.getCurrentConfig = lambda _group: "Nikon objective 100X"  # type: ignore[method-assign]
+    assert _objective_magnification(core) == 100
+
+
+def test_pl_map_writer_stores_flat_axes_and_appends_maps(tmp_path: Path) -> None:
     path = tmp_path / "pl-map.h5"
     config = PLMapConfig(
         "Sample",
@@ -54,55 +64,75 @@ def test_pl_map_writer_stores_nested_axes_and_parameters(tmp_path: Path) -> None
     assert isinstance(sequence, MDASequence)
     writer = HDF5PLMapWriter(
         path,
-        sample_x_um=np.array([0, 1]),
-        sample_y_um=np.array([2, 3]),
-        spectro_x_um=np.array([4, 5]),
-        spectro_y_um=np.array([6, 7]),
+        x_um=np.array([0, 1]),
+        y_um=np.array([2, 3]),
         sequence=sequence,
-        metadata={"excitation_device": "Excitation"},
+        metadata={"excitation_device": "Excitation", "objective_magnification": 100},
+        magnification=100,
+        spectro_start_um=(5, 6),
     )
     writer.start(np.zeros((1, 3), dtype=np.uint16), np.array([500, 501, 502]))
     writer.write(
         np.array([[11, 12, 13]], dtype=np.uint16),
         sample_index=(1, 0),
         spectro_index=(0, 1),
-        sample_position=(0, 3),
+        sample_position=(1, 3),
         spectro_position=(5, 6),
         event=MDAEvent(
             index={"sample_y": 1, "sample_x": 0, "spectro_y": 0, "spectro_x": 1},
             exposure=20,
-            metadata={"sample_position_um": (0, 3), "spectro_position_um": (5, 6)},
+            metadata={"sample_position_um": (1, 3), "spectro_position_um": (5, 6)},
         ),
     )
     writer.close()
 
     with h5py.File(path, "r") as h5_file:
-        spectra = h5_file["entry/data/spectra"]
-        assert spectra.shape == (2, 2, 2, 2, 3)
+        spectra = h5_file["entry/maps/map_0001/data/spectra"]
+        assert spectra.shape == (2, 2, 3)
         assert spectra.dtype == np.dtype("uint16")
         assert json.loads(spectra.attrs["axes"]) == [
-            "sample_y",
-            "sample_x",
-            "spectro_y",
-            "spectro_x",
-            "pixel",
+            "y",
+            "x",
+            "wavelength",
         ]
-        np.testing.assert_array_equal(spectra[1, 0, 0, 1], [11, 12, 13])
-        assert h5_file["entry/data/valid"][1, 0, 0, 1]
+        np.testing.assert_array_equal(spectra[1, 1], [11, 12, 13])
+        assert h5_file["entry/maps/map_0001/data/valid"][1, 1]
         np.testing.assert_array_equal(
-            h5_file["entry/axes/wavelength_nm"], [500, 501, 502]
+            h5_file["entry/maps/map_0001/axes/wavelength_nm"], [500, 501, 502]
         )
-        assert h5_file["entry/axes/sample_x_um"].attrs["units"] == "um"
-        record = json.loads(h5_file["entry/metadata/frame_records"][0])
-        assert record["sample_position_um"] == [0, 3]
+        assert h5_file["entry/maps/map_0001/axes/x_um"].attrs["units"] == "um"
+        record = json.loads(h5_file["entry/maps/map_0001/metadata/frame_records"][0])
+        assert record["sample_position_um"] == [1, 3]
+        assert record["sample_plane_position_um"] == [1, 3]
         assert record["event"]["exposure"] == 20
         assert record["event"]["metadata"]["spectro_position_um"] == [5, 6]
-        sequence_metadata = json.loads(h5_file["entry/metadata/useq_sequence_json"][()])
+        sequence_metadata = json.loads(
+            h5_file["entry/maps/map_0001/metadata/useq_sequence_json"][()]
+        )
         assert (
             sequence_metadata["metadata"]["pymmcore_gui"]["excitation_device"]
             == "Excitation"
         )
-        assert h5_file["entry"].attrs["status"] == "complete"
+        assert h5_file["entry/maps/map_0001"].attrs["status"] == "complete"
+
+    writer = HDF5PLMapWriter(
+        path,
+        x_um=np.array([0]),
+        y_um=np.array([0]),
+        sequence=sequence,
+        metadata={"sample_name": "P2137"},
+        magnification=100,
+        spectro_start_um=(0, 0),
+    )
+    writer.start(np.zeros((1, 3), dtype=np.uint16), None)
+    writer.close()
+    with h5py.File(path, "r") as h5_file:
+        assert "map_0001" in h5_file["entry/maps"]
+        assert "map_0002" in h5_file["entry/maps"]
+        summary = json.loads(
+            h5_file["entry/maps/map_0002/metadata/summary_json"][()]
+        )
+        assert summary["sample_name"] == "P2137"
 
 
 class _FakeCore:
@@ -121,10 +151,26 @@ class _FakeCore:
         return "Spectrometer"
 
     def getDevicePropertyNames(self, _device: str) -> list[str]:
-        return ["Wavelengths"]
+        return (
+            ["Wavelengths"]
+            if _device == "Spectrometer"
+            else ["Laser Power", "Mode"]
+        )
 
     def getProperty(self, _device: str, _name: str) -> str:
-        return "500,501,502"
+        return {
+            "Wavelengths": "500,501,502",
+            "Laser Power": "12.5",
+            "Mode": "CW",
+        }[_name]
+
+    def getCurrentConfig(self, group: str) -> str:
+        if group == "Objectives":
+            raise RuntimeError("no such group")
+        return "Nikon 100X Plan Fluor"
+
+    def getConfigData(self, _group: str, _preset: str) -> list[object]:
+        return []
 
     def setXYPosition(self, device: str, x: float, y: float) -> None:
         self.moves.append((device, x, y))
@@ -169,10 +215,22 @@ def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> No
     assert sum(device == "Sample" for device, *_ in core.moves) == 4
     assert sum(device == "Spectro" for device, *_ in core.moves) == 16
     with h5py.File(path, "r") as h5_file:
-        assert h5_file["entry/data/valid"][...].all()
-        assert len(h5_file["entry/metadata/frame_records"]) == 16
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group["data/valid"][...].all()
+        assert map_group["data/spectra"].shape == (4, 4, 3)
+        assert len(map_group["metadata/frame_records"]) == 16
+        metadata = json.loads(map_group["metadata/summary_json"][()])
+        assert metadata["objective_magnification"] == 100
+        assert metadata["excitation_power"] == "12.5"
+        assert metadata["excitation_device_properties"] == {
+            "Laser Power": "12.5",
+            "Mode": "CW",
+        }
         np.testing.assert_array_equal(
-            h5_file["entry/axes/wavelength_nm"], [500, 501, 502]
+            map_group["axes/wavelength_nm"], [500, 501, 502]
+        )
+        np.testing.assert_allclose(
+            map_group["axes/x_um"], [-0.505, -0.495, 0.495, 0.505]
         )
 
 
@@ -193,8 +251,8 @@ def test_pl_map_worker_records_cancel_after_current_spectrum(tmp_path: Path) -> 
     worker.run()
 
     with h5py.File(path, "r") as h5_file:
-        assert h5_file["entry"].attrs["status"] == "canceled"
-        assert h5_file["entry/data/valid"][...].sum() == 1
+        assert h5_file["entry/maps/map_0001"].attrs["status"] == "canceled"
+        assert h5_file["entry/maps/map_0001/data/valid"][...].sum() == 1
 
 
 def test_pl_map_worker_records_stage_error(tmp_path: Path) -> None:
@@ -218,8 +276,35 @@ def test_pl_map_worker_records_stage_error(tmp_path: Path) -> None:
     _PLMapWorker(core, config).run()  # type: ignore[arg-type]
 
     with h5py.File(path, "r") as h5_file:
-        assert h5_file["entry"].attrs["status"] == "error"
-        assert h5_file["entry"].attrs["error"] == "sample stage failed"
+        assert h5_file["entry/maps/map_0001"].attrs["status"] == "error"
+        assert h5_file["entry/maps/map_0001"].attrs["error"] == "sample stage failed"
+
+
+def test_missing_objective_fails_before_stage_movement(tmp_path: Path) -> None:
+    path = tmp_path / "missing-objective.h5"
+    config = PLMapConfig(
+        "Sample",
+        "Spectro",
+        ScanArea(1, 1, 1, "Center"),
+        ScanArea(1, 1, 1, "Center"),
+        10,
+        "Excitation",
+        path,
+    )
+    core = _FakeCore()
+    core.getCurrentConfig = lambda _group: ""  # type: ignore[method-assign]
+    worker = _PLMapWorker(core, config)  # type: ignore[arg-type]
+    worker.run()
+
+    assert not core.moves
+    assert not path.exists()
+
+
+def test_duplicate_combined_positions_are_rejected() -> None:
+    sample = np.array([-0.5, 0.5])
+    spectro = np.array([-50.0, 50.0])
+    with np.testing.assert_raises_regex(ValueError, "duplicate sample-plane"):
+        _combined_sample_axes(sample, sample, spectro, spectro, (0, 0), 100)
 
 
 def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None:
@@ -244,3 +329,4 @@ def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None
         "Excitation",
         "Camera",
     ]
+    assert widget.sample_name.placeholderText() == "P2137"

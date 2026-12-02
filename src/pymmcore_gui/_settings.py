@@ -193,6 +193,8 @@ class SettingsV1(BaseMMSettings):
     """Load the last used config on startup. None means undecided."""
     fallback_to_demo_config: bool = False
     """Load demo config if no config is found."""
+    accumulation_number: int = Field(default=1, ge=1)
+    """Global number of spectral scans to integrate."""
 
     @property
     def version_tuple(self) -> tuple[int, int, str]:

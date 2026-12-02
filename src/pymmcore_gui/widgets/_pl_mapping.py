@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -56,6 +57,7 @@ class PLMapConfig:
     exposure_ms: float
     excitation_device: str
     output_path: Path
+    sample_name: str = ""
 
 
 def _axis_coordinates(
@@ -172,8 +174,142 @@ def _wavelength_axis(mmc: CMMCorePlus) -> np.ndarray | None:
     return values if values.size and np.all(np.isfinite(values)) else None
 
 
+_MAGNIFICATION_RE = re.compile(
+    r"(?<![\w.])(?:X\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*X)(?!\w)",
+    re.IGNORECASE,
+)
+_EXCITATION_POWER_PROPERTY = "Laser Power"
+
+
+def _objective_label(mmc: CMMCorePlus) -> str:
+    """Return the active objective label from the configured objective group."""
+    errors: list[str] = []
+    for group in ("Objectives", "Objective"):
+        try:
+            preset = str(mmc.getCurrentConfig(group)).strip()
+            if not preset:
+                continue
+            data = mmc.getConfigData(group, preset)
+            settings = _config_settings(data)
+            for device, prop, value in settings:
+                if prop.casefold() == "label" and "objective" in device.casefold():
+                    return value
+                if prop.casefold() == "state" and "objective" in device.casefold():
+                    return str(mmc.getStateLabel(device, int(value)))
+            # Some configurations use the objective label itself as the preset.
+            if _MAGNIFICATION_RE.search(preset):
+                return preset
+        except Exception as exc:
+            errors.append(f"{group}: {exc}")
+    detail = f" ({'; '.join(errors)})" if errors else ""
+    raise ValueError(
+        "Could not determine the active objective from Objectives/Objective"
+        f"{detail}"
+    )
+
+
+def _config_settings(data: object) -> list[tuple[str, str, str]]:
+    """Normalize common pymmcore Configuration/ConfigSetting interfaces."""
+    if hasattr(data, "size") and hasattr(data, "getSetting"):
+        entries = [data.getSetting(i) for i in range(int(data.size()))]  # type: ignore[attr-defined]
+    else:
+        try:
+            entries = list(data)  # type: ignore[arg-type]
+        except TypeError:
+            return []
+    result: list[tuple[str, str, str]] = []
+    for entry in entries:
+        values = []
+        for method, attr in (
+            ("getDeviceLabel", "deviceLabel"),
+            ("getPropertyName", "propertyName"),
+            ("getPropertyValue", "propertyValue"),
+        ):
+            getter = getattr(entry, method, None)
+            value = getter() if callable(getter) else getattr(entry, attr, "")
+            values.append(str(value))
+        result.append((values[0], values[1], values[2]))
+    return result
+
+
+def _objective_magnification(mmc: CMMCorePlus) -> float:
+    """Read and validate the magnification embedded in the active objective label."""
+    label = _objective_label(mmc)
+    return _magnification_from_label(label)
+
+
+def _magnification_from_label(label: str) -> float:
+    """Parse one positive magnification from an objective label."""
+    matches = _MAGNIFICATION_RE.findall(label)
+    values = {float(before or after) for before, after in matches}
+    if len(values) != 1:
+        raise ValueError(
+            f"Objective label does not specify one magnification: {label!r}"
+        )
+    magnification = values.pop()
+    if not math.isfinite(magnification) or magnification <= 0:
+        raise ValueError(f"Invalid objective magnification in label: {label!r}")
+    return magnification
+
+
+def _excitation_properties(mmc: CMMCorePlus, device: str) -> tuple[dict[str, str], str]:
+    """Snapshot excitation device properties and return its configured power."""
+    properties: dict[str, str] = {}
+    for name in mmc.getDevicePropertyNames(device):
+        key = str(name)
+        properties[key] = str(mmc.getProperty(device, key))
+    power_property = _EXCITATION_POWER_PROPERTY.casefold()
+    power = next(
+        (
+            value
+            for name, value in properties.items()
+            if name.casefold() == power_property
+        ),
+        None,
+    )
+    if power is None:
+        raise ValueError(
+            f"Excitation device {device!r} has no "
+            f"{_EXCITATION_POWER_PROPERTY!r} property"
+        )
+    return properties, power
+
+
+def _combined_sample_axes(
+    sample_x: np.ndarray,
+    sample_y: np.ndarray,
+    spectro_x: np.ndarray,
+    spectro_y: np.ndarray,
+    spectro_start: tuple[float, float],
+    magnification: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return output axes and reject duplicate physical positions."""
+    x_values = np.round(
+        sample_x[:, None] + (spectro_x[None, :] - spectro_start[0]) / magnification,
+        9,
+    )
+    y_values = np.round(
+        sample_y[:, None] + (spectro_y[None, :] - spectro_start[1]) / magnification,
+        9,
+    )
+    total = sample_x.size * sample_y.size * spectro_x.size * spectro_y.size
+    positions = {
+        (float(x), float(y))
+        for sy in range(sample_y.size)
+        for sx in range(sample_x.size)
+        for py in range(spectro_y.size)
+        for px in range(spectro_x.size)
+        for x, y in ((x_values[sx, px], y_values[sy, py]),)
+    }
+    if len(positions) != total:
+        raise ValueError(
+            "Sample and spectrometer scans contain duplicate sample-plane positions"
+        )
+    return np.unique(x_values), np.unique(y_values)
+
+
 class _PLMapWorker(QThread):
-    """Acquire a nested two-stage scan off the GUI thread."""
+    """Acquire a two-stage PL scan and write its sample-plane map."""
 
     progressChanged = Signal(int, int)
     statusChanged = Signal(str)
@@ -194,16 +330,27 @@ class _PLMapWorker(QThread):
         error: str | None = None
         try:
             cfg = self._config
-            if cfg.output_path.exists():
-                raise FileExistsError(f"Output file already exists: {cfg.output_path}")
             if cfg.sample_stage == cfg.spectro_stage:
                 raise ValueError("Sample and Spectro must be different XY stages")
+            objective_label = _objective_label(self._mmc)
+            magnification = _magnification_from_label(objective_label)
+            excitation_properties, excitation_power = _excitation_properties(
+                self._mmc, cfg.excitation_device
+            )
             sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
             spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
             sample_center = (float(sample_xy[0]), float(sample_xy[1]))
             spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
             sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
             spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
+            output_x, output_y = _combined_sample_axes(
+                sample_x,
+                sample_y,
+                spectro_x,
+                spectro_y,
+                spectro_center,
+                magnification,
+            )
             sequence = build_mda_sequence(
                 cfg, (len(sample_y), len(sample_x)), (len(spectro_y), len(spectro_x))
             )
@@ -220,9 +367,15 @@ class _PLMapWorker(QThread):
                     f"Unsupported spectrometer pixel size: {bytes_per_pixel}"
                 )
             metadata = {
+                "sample_name": cfg.sample_name,
                 "camera_label": camera,
                 "excitation_device": cfg.excitation_device,
+                "excitation_power": excitation_power,
+                "excitation_power_property": _EXCITATION_POWER_PROPERTY,
+                "excitation_device_properties": excitation_properties,
                 "exposure_ms": cfg.exposure_ms,
+                "objective_label": objective_label,
+                "objective_magnification": magnification,
                 "sample_stage": cfg.sample_stage,
                 "spectro_stage": cfg.spectro_stage,
                 "sample_center_um": sample_center,
@@ -230,12 +383,12 @@ class _PLMapWorker(QThread):
             }
             writer = HDF5PLMapWriter(
                 cfg.output_path,
-                sample_x_um=sample_x,
-                sample_y_um=sample_y,
-                spectro_x_um=spectro_x,
-                spectro_y_um=spectro_y,
+                x_um=output_x,
+                y_um=output_y,
                 sequence=sequence,
                 metadata=metadata,
+                magnification=magnification,
+                spectro_start_um=spectro_center,
             )
             writer.start(
                 np.empty((pixel_height, pixel_width), dtype=pixel_dtype), wavelengths
@@ -346,6 +499,8 @@ class PLMappingWidget(QWidget):
         self.sample_group = _StageScanGroup("Sample scan", self)
         self.spectro_group = _StageScanGroup("Spectro scan", self)
         self.excitation = QComboBox(self)
+        self.sample_name = QLineEdit(self)
+        self.sample_name.setPlaceholderText("P2137")
         self.exposure = QDoubleSpinBox(self)
         self.exposure.setRange(0.001, 1_000_000.0)
         self.exposure.setDecimals(6)
@@ -363,6 +518,7 @@ class PLMappingWidget(QWidget):
         output_row.addWidget(self.path)
         output_row.addWidget(self.browse_button)
         form = QFormLayout()
+        form.addRow("Sample name", self.sample_name)
         form.addRow("Integration time", self.exposure)
         form.addRow("Excitation device", self.excitation)
         form.addRow("HDF5 output", output_row)
@@ -429,6 +585,7 @@ class PLMappingWidget(QWidget):
             exposure_ms=self.exposure.value(),
             excitation_device=self.excitation.currentText(),
             output_path=Path(output),
+            sample_name=self.sample_name.text().strip(),
         )
 
     def start_mapping(self) -> None:
@@ -437,10 +594,6 @@ class PLMappingWidget(QWidget):
             config = self._configuration()
             if config.sample_stage == config.spectro_stage:
                 raise ValueError("Choose two different XY stages")
-            if config.output_path.exists():
-                raise FileExistsError(
-                    f"Output file already exists: {config.output_path}"
-                )
         except (ValueError, FileExistsError) as exc:
             self.status.setText(str(exc))
             return
@@ -483,6 +636,7 @@ class PLMappingWidget(QWidget):
         for group in (self.sample_group, self.spectro_group):
             group.setEnabled(not acquiring)
         self.excitation.setEnabled(not acquiring)
+        self.sample_name.setEnabled(not acquiring)
         self.exposure.setEnabled(not acquiring)
         self.path.setEnabled(not acquiring)
         self.browse_button.setEnabled(not acquiring)
