@@ -11,6 +11,7 @@ import mplcursors  # type: ignore[import-untyped]
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import FormatStrFormatter
 from pymmcore_gui._settings import Settings
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
 
 COLOR = 'xkcd:light grey'
+Y_AXIS_DECIMAL_PLACES = 2
 mpl.rcParams['text.color'] = COLOR
 mpl.rcParams['axes.labelcolor'] = COLOR
 mpl.rcParams['xtick.color'] = COLOR
@@ -73,9 +75,15 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self.figure = Figure(facecolor=default_bg_color)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.axes = self.figure.add_subplot(111)
+        # Keep the left and bottom margins for axis labels and ticks, while using
+        # the otherwise empty space at the top and right for the spectrum itself.
+        self.figure.subplots_adjust(left = 0.95, right=0.99, top=0.985)
         self.axes.set_facecolor(default_bg_color)
         self.axes.set_xlabel("Pixel")
         self.axes.set_ylabel("Intensity")
+        self.axes.yaxis.set_major_formatter(
+            FormatStrFormatter(f"%.{Y_AXIS_DECIMAL_PLACES}e")
+        )
         self.axes.grid(True, alpha=0.25)
         (self._line,) = self.axes.plot([], [], linewidth=0.7)
         self._accumulation_number = Settings.instance().accumulation_number
