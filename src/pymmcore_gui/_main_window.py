@@ -86,6 +86,7 @@ class Toolbar(str, Enum):
     CAMERA_ACTIONS = "Camera Actions"
     OPTICAL_CONFIGS = "Optical Configs"
     EXPOSURE_TIME = "Exposure Time"
+    ACCUMULATION_NUMBER = "Number of Accumulations"
     SAVE_IMAGE = "Save Image"
     WIDGETS = "Widgets"
     SHUTTERS = "Shutters"

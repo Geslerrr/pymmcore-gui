@@ -6,7 +6,7 @@ from pymmcore_plus import CMMCorePlus, DeviceType
 from pymmcore_widgets import ShuttersWidget
 
 from pymmcore_gui._qt.QtWidgets import QToolBar, QWidget, QWidgetAction
-from pymmcore_gui.widgets._exposure_time_widget import ExposureTimeWidget
+from pymmcore_gui.widgets._exposure_time_widget import ExposureTimeWidget, AccumulationNumberWidget
 from pymmcore_gui.widgets._save_image_widget import SaveImageWidget
 
 
@@ -28,6 +28,7 @@ class ExposureTimeToolBar(QToolBar):
     def __init__(self, mmc: CMMCorePlus, parent: QWidget | None = None) -> None:
         super().__init__("Exposure Time", parent)
         self.addWidget(ExposureTimeWidget(mmc, parent=self))
+        self.addWidget(AccumulationNumberWidget(mmc, parent=self))
 
 
 class OCToolBar(QToolBar):

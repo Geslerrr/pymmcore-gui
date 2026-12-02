@@ -54,7 +54,8 @@ class ExposureTimeWidget(QWidget):
         # overwrite an unfinished value while the user is typing it.
         self.spin_box.setKeyboardTracking(False)
         self.spin_box.setSuffix(" ms")
-        self.spin_box.setMinimumWidth(100)
+        self.spin_box.setMinimumWidth(40)
+        self.spin_box.setMaximumWidth(120)
         self.spin_box.setValue(self._mmc.getExposure())
 
         layout = QHBoxLayout(self)
@@ -140,7 +141,8 @@ class AccumulationNumberWidget(QWidget):
         self.spin_box.setRange(1, 1_000_000)
         self.spin_box.setSingleStep(1)
         self.spin_box.setKeyboardTracking(False)
-        self.spin_box.setMinimumWidth(100)
+        self.spin_box.setMinimumWidth(40)
+        self.spin_box.setMaximumWidth(90)
         self.spin_box.setValue(Settings.instance().accumulation_number)
 
         layout = QHBoxLayout(self)
