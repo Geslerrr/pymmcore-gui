@@ -195,6 +195,10 @@ class SettingsV1(BaseMMSettings):
     """Load demo config if no config is found."""
     accumulation_number: int = Field(default=1, ge=1)
     """Global number of spectral scans to integrate."""
+    stage_control_order: list[str] = Field(default_factory=list)
+    stage_control_hidden: set[str] = Field(default_factory=set)
+    stage_control_nm: set[str] = Field(default_factory=set)
+    saved_stage_positions: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
     def version_tuple(self) -> tuple[int, int, str]:

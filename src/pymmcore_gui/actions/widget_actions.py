@@ -45,6 +45,7 @@ class WidgetAction(ActionKey):
     STAGE_CONTROL = "pymmcore_gui.stage_control_widget"
     STAGE_EXPLORER = "pymmcore_gui.stage_explorer_widget"
     PL_MAPPING = "pymmcore_gui.pl_mapping_widget"
+    STAGE_POSITIONS = "pymmcore_gui.stage_positions_widget"
     CONFIG_WIZARD = "pymmcore_gui.hardware_config_wizard"
 
 
@@ -206,6 +207,13 @@ def create_stage_widget(parent: QWidget) -> StagesControlWidget:
     return StagesControlWidget(parent=parent, mmcore=_get_core(parent))
 
 
+def create_stage_positions_widget(parent: QWidget) -> QWidget:
+    """Create the saved Stage Positions widget."""
+    from pymmcore_gui.widgets._stage_positions import StagePositionsWidget
+
+    return StagePositionsWidget(parent=parent, mmcore=_get_core(parent))
+
+
 def create_config_wizard(parent: QWidget) -> pmmw.ConfigWizard:
     """Create the Hardware Configuration Wizard."""
     from pymmcore_widgets import ConfigWizard
@@ -358,5 +366,13 @@ show_pl_mapping = WidgetActionInfo(
     shortcut="Ctrl+Shift+L",
     icon="mdi-light:grid",
     create_widget=create_pl_mapping_widget,
+    dock_area=DockWidgetArea.LeftDockWidgetArea,
+)
+
+show_stage_positions = WidgetActionInfo(
+    key=WidgetAction.STAGE_POSITIONS,
+    text="Stage Positions",
+    icon="mdi:map-marker",
+    create_widget=create_stage_positions_widget,
     dock_area=DockWidgetArea.LeftDockWidgetArea,
 )

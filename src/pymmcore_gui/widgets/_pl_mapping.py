@@ -22,11 +22,14 @@ from pymmcore_gui._qt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
+from pymmcore_gui._settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -58,6 +61,8 @@ class PLMapConfig:
     excitation_device: str
     output_path: Path
     sample_name: str = ""
+    integrated_scans: int = 1
+    note: str = ""
 
 
 def _axis_coordinates(
@@ -126,8 +131,9 @@ def build_mda_sequence(
     config: PLMapConfig,
     sample_shape: tuple[int, int],
     spectro_shape: tuple[int, int],
+    integrated_scans: int = 1,
 ) -> MDASequence:
-    """Create a useq sequence that records mapping parameters and Spectro grid."""
+    """Create a useq sequence with mapping parameters and integration count."""
     details = {
         "kind": "nested_pl_map",
         "sample_stage": config.sample_stage,
@@ -137,6 +143,7 @@ def build_mda_sequence(
         "sample_shape_yx": sample_shape,
         "spectro_shape_yx": spectro_shape,
         "exposure_ms": config.exposure_ms,
+        "integrated_scans": integrated_scans,
         "excitation_device": config.excitation_device,
         "output_path": str(config.output_path),
     }
@@ -178,7 +185,7 @@ _MAGNIFICATION_RE = re.compile(
     r"(?<![\w.])(?:X\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*X)(?!\w)",
     re.IGNORECASE,
 )
-_EXCITATION_POWER_PROPERTY = "Laser Power"
+_EXCITATION_POWER_PROPERTY = "PowerSetpoint"
 
 
 def _objective_label(mmc: CMMCorePlus) -> str:
@@ -337,6 +344,7 @@ class _PLMapWorker(QThread):
             excitation_properties, excitation_power = _excitation_properties(
                 self._mmc, cfg.excitation_device
             )
+            integrated_scans = max(1, int(cfg.integrated_scans))
             sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
             spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
             sample_center = (float(sample_xy[0]), float(sample_xy[1]))
@@ -352,7 +360,10 @@ class _PLMapWorker(QThread):
                 magnification,
             )
             sequence = build_mda_sequence(
-                cfg, (len(sample_y), len(sample_x)), (len(spectro_y), len(spectro_x))
+                cfg,
+                (len(sample_y), len(sample_x)),
+                (len(spectro_y), len(spectro_x)),
+                integrated_scans,
             )
             total = len(sample_x) * len(sample_y) * len(spectro_x) * len(spectro_y)
             self._mmc.setExposure(cfg.exposure_ms)
@@ -360,20 +371,16 @@ class _PLMapWorker(QThread):
             wavelengths = _wavelength_axis(self._mmc)
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
-            bytes_per_pixel = int(self._mmc.getBytesPerPixel())
-            pixel_dtype = {1: np.uint8, 2: np.uint16, 4: np.uint32}.get(bytes_per_pixel)
-            if pixel_dtype is None:
-                raise ValueError(
-                    f"Unsupported spectrometer pixel size: {bytes_per_pixel}"
-                )
             metadata = {
                 "sample_name": cfg.sample_name,
+                "note": cfg.note,
                 "camera_label": camera,
                 "excitation_device": cfg.excitation_device,
                 "excitation_power": excitation_power,
                 "excitation_power_property": _EXCITATION_POWER_PROPERTY,
                 "excitation_device_properties": excitation_properties,
                 "exposure_ms": cfg.exposure_ms,
+                "integrated_scans": integrated_scans,
                 "objective_label": objective_label,
                 "objective_magnification": magnification,
                 "sample_stage": cfg.sample_stage,
@@ -391,7 +398,7 @@ class _PLMapWorker(QThread):
                 spectro_start_um=spectro_center,
             )
             writer.start(
-                np.empty((pixel_height, pixel_width), dtype=pixel_dtype), wavelengths
+                np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
             )
             done = 0
             for sy, sx, sample_px, sample_py in _scan_order(
@@ -410,8 +417,16 @@ class _PLMapWorker(QThread):
                         break
                     self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
                     self._mmc.waitForDevice(cfg.spectro_stage)
-                    self._mmc.snapImage()
-                    spectrum = np.asarray(self._mmc.getImage())
+                    spectrum_sum: np.ndarray | None = None
+                    for _ in range(integrated_scans):
+                        self._mmc.snapImage()
+                        frame = np.asarray(self._mmc.getImage(), dtype=np.float64)
+                        spectrum_sum = (
+                            frame.copy()
+                            if spectrum_sum is None
+                            else spectrum_sum + frame
+                        )
+                    assert spectrum_sum is not None
                     event = MDAEvent(
                         index={
                             "sample_y": sy,
@@ -424,10 +439,11 @@ class _PLMapWorker(QThread):
                             "sample_position_um": (sample_px, sample_py),
                             "spectro_position_um": (spectro_px, spectro_py),
                             "excitation_device": cfg.excitation_device,
+                            "integrated_scans": integrated_scans,
                         },
                     )
                     writer.write(
-                        spectrum,
+                        spectrum_sum,
                         sample_index=(sy, sx),
                         spectro_index=(py, px),
                         sample_position=(sample_px, sample_py),
@@ -503,9 +519,21 @@ class PLMappingWidget(QWidget):
         self.sample_name.setPlaceholderText("P2137")
         self.exposure = QDoubleSpinBox(self)
         self.exposure.setRange(0.001, 1_000_000.0)
-        self.exposure.setDecimals(6)
+        self.exposure.setDecimals(2)
         self.exposure.setValue(float(self._mmc.getExposure()))
         self.exposure.setSuffix(" ms")
+        self.integrated_scans = QSpinBox(self)
+        self.integrated_scans.setRange(1, 100_000)
+        self.integrated_scans.setValue(
+            max(1, int(Settings.instance().accumulation_number))
+        )
+        self.integrated_scans.setToolTip(
+            "Number of spectra summed at every map position"
+        )
+        self.note = QPlainTextEdit(self)
+        self.note.setPlaceholderText("Free-text note saved with the map")
+        self.note.setTabChangesFocus(True)
+        self.note.setFixedHeight(self.note.fontMetrics().lineSpacing() * 4 + 12)
         self.path = QLineEdit(self)
         self.browse_button = QPushButton("Browse…", self)
         self.start_button = QPushButton("Start mapping", self)
@@ -520,7 +548,9 @@ class PLMappingWidget(QWidget):
         form = QFormLayout()
         form.addRow("Sample name", self.sample_name)
         form.addRow("Integration time", self.exposure)
+        form.addRow("Scans to integrate", self.integrated_scans)
         form.addRow("Excitation device", self.excitation)
+        form.addRow("Note", self.note)
         form.addRow("HDF5 output", output_row)
         buttons = QHBoxLayout()
         buttons.addWidget(self.start_button)
@@ -586,6 +616,8 @@ class PLMappingWidget(QWidget):
             excitation_device=self.excitation.currentText(),
             output_path=Path(output),
             sample_name=self.sample_name.text().strip(),
+            integrated_scans=self.integrated_scans.value(),
+            note=self.note.toPlainText().strip(),
         )
 
     def start_mapping(self) -> None:
@@ -638,6 +670,8 @@ class PLMappingWidget(QWidget):
         self.excitation.setEnabled(not acquiring)
         self.sample_name.setEnabled(not acquiring)
         self.exposure.setEnabled(not acquiring)
+        self.integrated_scans.setEnabled(not acquiring)
+        self.note.setEnabled(not acquiring)
         self.path.setEnabled(not acquiring)
         self.browse_button.setEnabled(not acquiring)
 
