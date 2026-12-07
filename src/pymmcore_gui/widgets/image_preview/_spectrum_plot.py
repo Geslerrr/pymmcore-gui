@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
 
 COLOR = 'xkcd:light grey'
-Y_AXIS_DECIMAL_PLACES = 2
+Y_AXIS_DECIMAL_PLACES = 1
 mpl.rcParams['text.color'] = COLOR
 mpl.rcParams['axes.labelcolor'] = COLOR
 mpl.rcParams['xtick.color'] = COLOR

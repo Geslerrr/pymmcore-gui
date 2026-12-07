@@ -154,13 +154,13 @@ class _FakeCore:
         return (
             ["Wavelengths"]
             if _device == "Spectrometer"
-            else ["Laser Power", "Mode"]
+            else ["PowerSetpoint", "Mode"]
         )
 
     def getProperty(self, _device: str, _name: str) -> str:
         return {
             "Wavelengths": "500,501,502",
-            "Laser Power": "12.5",
+            "PowerSetpoint": "12.5",
             "Mode": "CW",
         }[_name]
 
@@ -223,7 +223,7 @@ def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> No
         assert metadata["objective_magnification"] == 100
         assert metadata["excitation_power"] == "12.5"
         assert metadata["excitation_device_properties"] == {
-            "Laser Power": "12.5",
+            "PowerSetpoint": "12.5",
             "Mode": "CW",
         }
         np.testing.assert_array_equal(
@@ -232,6 +232,29 @@ def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> No
         np.testing.assert_allclose(
             map_group["axes/x_um"], [-0.505, -0.495, 0.495, 0.505]
         )
+
+
+def test_pl_map_worker_integrates_scans_and_saves_note(tmp_path: Path) -> None:
+    path = tmp_path / "integrated-map.h5"
+    config = PLMapConfig(
+        "Sample",
+        "Spectro",
+        ScanArea(1, 1, 1, "Center"),
+        ScanArea(1, 1, 1, "Center"),
+        10,
+        "Excitation",
+        path,
+        integrated_scans=3,
+        note="cryostat at 4 K\nsecond line",
+    )
+    _PLMapWorker(_FakeCore(), config).run()  # type: ignore[arg-type]
+
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        np.testing.assert_array_equal(map_group["data/spectra"][0, 0], [3, 6, 9])
+        metadata = json.loads(map_group["metadata/summary_json"][()])
+        assert metadata["integrated_scans"] == 3
+        assert metadata["note"] == "cryostat at 4 K\nsecond line"
 
 
 def test_pl_map_worker_records_cancel_after_current_spectrum(tmp_path: Path) -> None:
@@ -330,3 +353,10 @@ def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None
         "Camera",
     ]
     assert widget.sample_name.placeholderText() == "P2137"
+
+    widget.integrated_scans.setValue(5)
+    widget.note.setPlainText("  test note  ")
+    widget.path.setText("map")
+    config = widget._configuration()
+    assert config.integrated_scans == 5
+    assert config.note == "test note"
