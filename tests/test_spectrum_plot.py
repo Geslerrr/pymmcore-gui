@@ -90,6 +90,35 @@ def test_log_y_ignores_nonpositive_manual_min(preview: SpectrumPlotPreview) -> N
     assert preview.axes.get_ylim() == (1, 1000)
 
 
+def _y_tick_labels(preview: SpectrumPlotPreview) -> list[str]:
+    preview.canvas.draw()
+    return [t.get_text() for t in preview.axes.get_yticklabels() if t.get_text()]
+
+
+def test_sci_y_toggle(preview: SpectrumPlotPreview) -> None:
+    preview.append(np.linspace(1, 12000, 50)[None, :])
+
+    # on by default: scientific labels on a linear axis
+    assert preview._sci_y.isChecked()
+    assert all("e+" in label for label in _y_tick_labels(preview))
+
+    preview._sci_y.setChecked(False)  # plain numbers, no exponent or offset
+    labels = _y_tick_labels(preview)
+    assert labels
+    assert all("e" not in label for label in labels)
+    assert preview.axes.yaxis.get_offset_text().get_text() == ""
+
+    preview._log_y.setChecked(True)  # plain on a log axis: 10, 100, 1000 ...
+    assert "1000" in _y_tick_labels(preview)
+
+    preview._sci_y.setChecked(True)  # scientific on a log axis: 10^3
+    assert any("10^{3}" in label for label in _y_tick_labels(preview))
+
+    # the choice survives switching Log Y off again
+    preview._log_y.setChecked(False)
+    assert all("e+" in label for label in _y_tick_labels(preview))
+
+
 def test_auto_y_off_keeps_range(preview: SpectrumPlotPreview) -> None:
     preview.append(DIM)
     preview._auto_y.setChecked(False)

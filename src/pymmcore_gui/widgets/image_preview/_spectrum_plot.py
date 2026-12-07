@@ -11,7 +11,12 @@ import mplcursors  # type: ignore[import-untyped]
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import FormatStrFormatter
+from matplotlib.ticker import (
+    FormatStrFormatter,
+    LogFormatterSciNotation,
+    NullFormatter,
+    ScalarFormatter,
+)
 from pymmcore_gui._settings import Settings
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
@@ -81,9 +86,6 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self.axes.set_facecolor(default_bg_color)
         self.axes.set_xlabel("Pixel")
         self.axes.set_ylabel("Intensity")
-        self.axes.yaxis.set_major_formatter(
-            FormatStrFormatter(f"%.{Y_AXIS_DECIMAL_PLACES}e")
-        )
         self.axes.grid(True, alpha=0.25)
         (self._line,) = self.axes.plot([], [], linewidth=0.7)
         self._accumulation_number = Settings.instance().accumulation_number
@@ -140,6 +142,14 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._log_y = QCheckBox("Log Y", self)
         self._log_y.toggled.connect(self._on_log_toggled)
         rows[1].addWidget(self._log_y)
+
+        # Scientific notation for the Y tick labels (on by default): 1.2e+03 on a
+        # linear axis, 10^3 on a log axis. Off: plain numbers (1200, 1000).
+        self._sci_y = QCheckBox("Sci Y", self)
+        self._sci_y.setChecked(True)
+        self._sci_y.toggled.connect(self._on_sci_toggled)
+        rows[1].addWidget(self._sci_y)
+        self._apply_y_format()
 
         # Save button at the right end of the Y row
         self._save_button = QPushButton("Save spectrum…", self)
@@ -248,11 +258,40 @@ class SpectrumPlotPreview(ImagePreviewBase):
 
     def _on_log_toggled(self, on: bool) -> None:
         self.axes.set_yscale("log" if on else "linear")
+        self._apply_y_format()  # changing the scale resets the tick formatters
         if self._auto_y.isChecked():
             self._auto_scale_y(force=True)
         else:
             self._apply_manual_limits()
         self._redraw()
+
+    def _on_sci_toggled(self, _on: bool) -> None:
+        self._apply_y_format()
+        self._redraw()
+
+    def _apply_y_format(self) -> None:
+        """Set the Y tick labels to scientific or plain, for the current scale."""
+        yaxis = self.axes.yaxis
+        sci = self._sci_y.isChecked()
+        if self._log_y.isChecked():
+            if sci:  # matplotlib's log default: 10^3
+                yaxis.set_major_formatter(LogFormatterSciNotation())
+                yaxis.set_minor_formatter(LogFormatterSciNotation(labelOnlyBase=False))
+            else:  # 1000, with no labels on the minor ticks
+                yaxis.set_major_formatter(self._plain_formatter())
+                yaxis.set_minor_formatter(NullFormatter())
+        elif sci:
+            yaxis.set_major_formatter(FormatStrFormatter(f"%.{Y_AXIS_DECIMAL_PLACES}e"))
+        else:
+            yaxis.set_major_formatter(self._plain_formatter())
+
+    @staticmethod
+    def _plain_formatter() -> ScalarFormatter:
+        """Plain numbers: no scientific notation and no offset."""
+        formatter = ScalarFormatter()
+        formatter.set_scientific(False)
+        formatter.set_useOffset(False)
+        return formatter
 
     def _redraw(self) -> None:
         self.canvas.draw_idle()  # type: ignore[no-untyped-call]
