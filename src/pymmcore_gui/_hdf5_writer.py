@@ -235,6 +235,7 @@ class HDF5PLMapWriter:
         magnification: float,
         spectro_start_um: tuple[float, float],
         spectro_shape: tuple[int, int] | None = None,
+        inner_name: str = "spectro",
     ) -> None:
         self.path = Path(path)
         self.x_um = np.asarray(x_um, dtype=np.float64)
@@ -244,6 +245,9 @@ class HDF5PLMapWriter:
         self.magnification = float(magnification)
         self.spectro_start_um = spectro_start_um
         self.spectro_shape = spectro_shape
+        # Name of the inner (fine) scan stage: "spectro" or "piezo".
+        # `spectro_start_um` / `magnification` are its start and offset divisor.
+        self.inner_name = inner_name
         self._file: h5py.File | None = None
         self._map: h5py.Group | None = None
         self._data: h5py.Dataset | None = None
@@ -271,6 +275,7 @@ class HDF5PLMapWriter:
         map_group = maps.create_group(f"map_{map_number:04d}")
         self._map = map_group
         map_group.attrs["status"] = "acquiring"
+        map_group.attrs["mode"] = f"sample_{self.inner_name}"
         map_group.attrs["background"] = _latest_matching_background(
             entry, self.spectro_shape, spectrum.size
         )
@@ -336,8 +341,14 @@ class HDF5PLMapWriter:
         sample_position: tuple[float, float],
         spectro_position: tuple[float, float],
         event: MDAEvent,
+        background_index: tuple[int, int] | None = None,
     ) -> None:
-        """Write a spectrum and its dual-stage coordinates."""
+        """Write a spectrum and its dual-stage coordinates.
+
+        `spectro_index` / `spectro_position` refer to the inner scan stage.
+        `background_index` is the spectro grid index whose background applies;
+        it defaults to `spectro_index`.
+        """
         if self._data is None or self._valid is None or self._records is None:
             raise RuntimeError("PL map writer has not been started")
         vector = _spectrum_vector(spectrum)
@@ -359,7 +370,10 @@ class HDF5PLMapWriter:
         self._data[index] = vector
         self._valid[index] = True
         number = (
-            background_number(spectro_index, self.spectro_shape)
+            background_number(
+                spectro_index if background_index is None else background_index,
+                self.spectro_shape,
+            )
             if self.spectro_shape is not None
             else -1
         )
@@ -370,7 +384,7 @@ class HDF5PLMapWriter:
             "background_number": number,
             "event": event,
             "sample_position_um": sample_position,
-            "spectro_position_um": spectro_position,
+            f"{self.inner_name}_position_um": spectro_position,
             "sample_plane_position_um": position,
         }
         self._records.resize((len(self._records) + 1,))
