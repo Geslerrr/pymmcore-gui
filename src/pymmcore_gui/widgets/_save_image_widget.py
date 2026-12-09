@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-import tifffile
-from pymmcore_plus import CMMCorePlus
-import numpy as np
-from PIL import Image
-
+from pymmcore_gui._image_export import save_tif_and_png
 from pymmcore_gui._qt.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -15,6 +11,9 @@ from pymmcore_gui._qt.QtWidgets import (
     QPushButton,
     QWidget,
 )
+
+if TYPE_CHECKING:
+    from pymmcore_plus import CMMCorePlus
 
 
 class SaveImageWidget(QWidget):
@@ -53,37 +52,18 @@ class SaveImageWidget(QWidget):
 
             filename, _ = QFileDialog.getSaveFileName(
                 self,
-                "Save image",
-                "image.png",
-                "PNG images (*.png)",
+                "Save image (TIFF for analysis + PNG for viewing)",
+                "image.tif",
+                "TIFF + PNG (*.tif *.png)",
             )
 
             if not filename:
                 return
 
-            path = Path(filename)
-            if path.suffix.lower() != ".png":
-                path = path.with_suffix(".png")
+            # Raw values go in the .tif; a stretched 8-bit copy goes in the .png
+            tif_path, png_path = save_tif_and_png(image, filename)
 
-            # Convert to 8-bit for broad PNG viewer compatibility
-            image = np.asarray(image)
-
-            if image.dtype != np.uint8:
-                image_min = image.min()
-                image_max = image.max()
-
-                if image_max > image_min:
-                    image = (
-                            (image.astype(np.float32) - image_min)
-                            / (image_max - image_min)
-                            * 255
-                    ).astype(np.uint8)
-                else:
-                    image = np.zeros(image.shape, dtype=np.uint8)
-
-            Image.fromarray(image).save(path)
-
-            self.status_label.setText(f"Saved: {path.name}")
+            self.status_label.setText(f"Saved: {tif_path.name} + {png_path.name}")
 
         except Exception as e:
             QMessageBox.critical(

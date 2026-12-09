@@ -3,10 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pymmcore_gui.widgets._exposure_time_widget import AccumulationNumberWidget
+
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._settings import Settings, settings_events
 from pymmcore_gui.widgets._exception_log import ExceptionLog
-from pymmcore_gui.widgets._exposure_time_widget import AccumulationNumberWidget
 from pymmcore_gui.widgets._settings_dialog import FIELDS, SettingsDialog
 
 if TYPE_CHECKING:

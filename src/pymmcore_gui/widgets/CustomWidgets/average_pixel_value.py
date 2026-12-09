@@ -1,6 +1,7 @@
-from pymmcore_plus import CMMCorePlus
-from pymmcore_gui._qt.QtWidgets import QMenu
 import numpy as np
+from pymmcore_plus import CMMCorePlus
+
+from pymmcore_gui._qt.QtWidgets import QMenu
 
 
 def add_menu_entry(menu: QMenu, mmc: CMMCorePlus, log) -> None:

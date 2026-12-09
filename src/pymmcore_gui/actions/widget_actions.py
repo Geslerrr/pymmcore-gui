@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from pymmcore_gui._qt.QtCore import QObject
     from pymmcore_gui.widgets._exception_log import ExceptionLog
     from pymmcore_gui.widgets._mm_console import MMConsole
-    from pymmcore_gui.widgets._pl_mapping import PLMappingWidget
     from pymmcore_gui.widgets._stage_control import StagesControlWidget
+    from pymmcore_gui.widgets.CustomWidgets._pl_mapping import PLMappingWidget
 
 QWidgetType = Annotated[QWidget, _ensure_isinstance(QWidget)]
 
@@ -210,7 +210,7 @@ def create_stage_widget(parent: QWidget) -> StagesControlWidget:
 
 def create_stage_positions_widget(parent: QWidget) -> QWidget:
     """Create the saved Stage Positions widget."""
-    from pymmcore_gui.widgets._stage_positions import StagePositionsWidget
+    from pymmcore_gui.widgets.CustomWidgets._stage_positions import StagePositionsWidget
 
     return StagePositionsWidget(parent=parent, mmcore=_get_core(parent))
 
@@ -233,7 +233,7 @@ def create_stage_explorer_widget(parent: QWidget) -> pmmw.StageExplorer:
 
 def create_pl_mapping_widget(parent: QWidget) -> PLMappingWidget:
     """Create the PL spectral mapping widget."""
-    from pymmcore_gui.widgets._pl_mapping import PLMappingWidget
+    from pymmcore_gui.widgets.CustomWidgets._pl_mapping import PLMappingWidget
 
     return PLMappingWidget(parent=parent, mmcore=_get_core(parent))
 

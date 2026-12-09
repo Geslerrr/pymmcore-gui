@@ -12,7 +12,7 @@ from useq import MDAEvent, MDASequence
 from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
 from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
-from pymmcore_gui.widgets._pl_mapping import (
+from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     PLMapConfig,
     PLMappingWidget,
     ScanArea,
@@ -214,6 +214,12 @@ class _FakeCore:
     def getImageWidth(self) -> int:
         return 3
 
+    def getDeviceType(self, _device: str) -> DeviceType:
+        return DeviceType.Generic
+
+    def hasPropertyLimits(self, _device: str, _name: str) -> bool:
+        return False
+
     def getImageHeight(self) -> int:
         return 1
 
@@ -361,11 +367,15 @@ def test_missing_objective_fails_before_stage_movement(tmp_path: Path) -> None:
     assert not path.exists()
 
 
-def test_duplicate_combined_positions_are_rejected() -> None:
+def test_duplicate_combined_positions_are_counted() -> None:
     sample = np.array([-0.5, 0.5])
     spectro = np.array([-50.0, 50.0])
-    with np.testing.assert_raises_regex(ValueError, "duplicate sample-plane"):
-        _combined_sample_axes(sample, sample, spectro, spectro, (0, 0), 100)
+    x, y, duplicates = _combined_sample_axes(
+        sample, sample, spectro, spectro, (0, 0), 100
+    )
+    np.testing.assert_allclose(x, [-1.0, 0.0, 1.0])
+    np.testing.assert_allclose(y, [-1.0, 0.0, 1.0])
+    assert duplicates == 16 - 9
 
 
 def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None:
@@ -651,7 +661,7 @@ def test_pl_map_worker_piezo_mode(tmp_path: Path) -> None:
         assert details["piezo_shape_yx"] == [2, 2]
 
 
-def test_piezo_mode_rejects_overlapping_grids(tmp_path: Path) -> None:
+def test_piezo_mode_warns_about_overlapping_grids(tmp_path: Path) -> None:
     path = tmp_path / "overlap.h5"
     core = _FakeCore()
     config = _config(
@@ -661,12 +671,68 @@ def test_piezo_mode_rejects_overlapping_grids(tmp_path: Path) -> None:
         piezo_area=ScanArea(1, 1, 1, "Center"),
     )
     errors: list[str] = []
+    warnings: list[str] = []
+    worker = _PLMapWorker(core, config)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.warning.connect(warnings.append)
+    worker.run()
+    assert not errors
+    assert "overlap" in warnings[0]
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        # 16 spectra on a 3x3 image; every spectrum is still recorded.
+        assert map_group["data/spectra"].shape[:2] == (3, 3)
+        assert len(map_group["metadata/frame_records"]) == 16
+
+
+def test_piezo_only_mode_keeps_sample_stage_still(tmp_path: Path) -> None:
+    path = tmp_path / "piezo-only.h5"
+    core = _FakeCore()
+    core.getCurrentConfig = lambda _group: ""  # type: ignore[method-assign]
+    config = _config(
+        path,
+        mode="piezo_only",
+        piezo_stage="Piezo",
+        piezo_area=ScanArea(0.2, 0.2, 0.2, "Center"),
+    )
+    assert config.uses_piezo and not config.moves_sample
+    errors: list[str] = []
     worker = _PLMapWorker(core, config)  # type: ignore[arg-type]
     worker.failed.connect(errors.append)
     worker.run()
-    assert "duplicate sample-plane" in errors[0]
-    assert not core.moves
-    assert not path.exists()
+
+    assert not errors
+    devices = [device for device, *_ in core.moves]
+    assert set(devices) == {"Piezo"}
+    assert devices.count("Piezo") == 5  # 4 points + return to start
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        assert map_group["data/valid"][...].all()
+        np.testing.assert_allclose(map_group["axes/x_um"], [-0.1, 0.1])
+        assert (map_group["data/background_number"][...] == 0).all()
+        metadata = json.loads(map_group["metadata/summary_json"][()])
+        assert metadata["map_mode"] == "piezo_only"
+        assert metadata["sample_stage_moved"] is False
+
+    # Same stage for sample and piezo is fine when the sample does not move.
+    same = _config(
+        tmp_path / "same.h5",
+        mode="piezo_only",
+        piezo_stage="Sample",
+        piezo_area=ScanArea(0.2, 0.2, 0.2, "Center"),
+    )
+    errors.clear()
+    worker = _PLMapWorker(_FakeCore(), same)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert not errors
+
+    # The background is a single spectrum, as in piezo mode.
+    bg_core = _FakeCore()
+    _PLBackgroundWorker(bg_core, config).run()  # type: ignore[arg-type]
+    assert not bg_core.moves
 
 
 def test_piezo_mode_requires_distinct_piezo_stage(tmp_path: Path) -> None:
@@ -757,8 +823,94 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore, monkeypatch) -> None:
     with pytest.raises(ValueError, match="piezo XY stage"):
         widget._configuration()
 
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo_only"))
+    assert widget.current_mode() == "piezo_only"
+    assert not widget.sample_group.isVisible()
+    assert widget.piezo_group.isVisible()
+    widget.refresh_devices()
+    widget.piezo_group.stage.setCurrentText("Piezo")
+    widget.sample_group.stage.clear()
+    assert widget._configuration().mode == "piezo_only"
+
+    widget._task = "Mapping"
+    widget._on_warning("scans overlap")
+    widget._on_finished("complete")
+    assert widget.status.text() == "Mapping complete (warning: scans overlap)"
+
     widget._set_acquiring(True)
     assert not widget.mode.isEnabled()
     assert not widget.piezo_group.isEnabled()
     widget._set_acquiring(False)
     assert widget.mode.isEnabled()
+
+
+class _FakeShutterCore(_FakeCore):
+    """Excitation is a shutter device (e.g. Coherent Cube) that rejects 0 mW."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shutter_open = True
+        self.autoshutter = True
+
+    def getDeviceType(self, _device: str) -> DeviceType:
+        return DeviceType.Shutter
+
+    def getShutterDevice(self) -> str:
+        return "Excitation"
+
+    def getAutoShutter(self) -> bool:
+        return self.autoshutter
+
+    def setAutoShutter(self, state: bool) -> None:
+        self.autoshutter = state
+
+    def getShutterOpen(self, _device: str) -> bool:
+        return self.shutter_open
+
+    def setShutterOpen(self, _device: str, state: bool) -> None:
+        self.shutter_open = state
+
+    def setProperty(self, device: str, name: str, value: object) -> None:
+        if name == "PowerSetpoint" and float(str(value)) == 0:
+            raise RuntimeError("Invalid property value: PowerSetpoint")
+        super().setProperty(device, name, value)
+
+    def getImage(self) -> np.ndarray:
+        if self.after_image is not None:
+            self.after_image()
+        if self.autoshutter:
+            self.shutter_open = True  # snapImage would reopen the shutter
+        if not self.shutter_open:
+            return np.array([[0, 1, 0]], dtype=np.uint16)
+        return np.array([[1, 2, 3]], dtype=np.uint16)
+
+
+def test_pl_background_closes_shutter_excitation(tmp_path: Path) -> None:
+    path = tmp_path / "shutter-background.h5"
+    core = _FakeShutterCore()
+    errors: list[str] = []
+    worker = _PLBackgroundWorker(core, _piezo_config(path))  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+
+    assert not errors
+    assert core.property_calls == []  # power is left alone
+    assert core.shutter_open
+    assert core.autoshutter
+    with h5py.File(path, "r") as h5_file:
+        group = h5_file["entry/backgrounds/background_0001"]
+        assert group.attrs["status"] == "complete"
+        np.testing.assert_array_equal(group["data/spectra"][0], [0, 1, 0])
+        metadata = json.loads(group["metadata/summary_json"][()])
+        assert metadata["excitation_power_during"] == "shutter closed"
+
+
+def test_pl_background_uses_power_lower_limit(tmp_path: Path) -> None:
+    core = _FakeCore()
+    core.hasPropertyLimits = lambda _d, _n: True  # type: ignore[method-assign]
+    core.getPropertyLowerLimit = lambda _d, _n: 0.5  # type: ignore[attr-defined]
+    _PLBackgroundWorker(core, _piezo_config(tmp_path / "b.h5")).run()  # type: ignore[arg-type]
+    assert core.property_calls == [
+        ("Excitation", "PowerSetpoint", "0.5"),
+        ("Excitation", "PowerSetpoint", "12.5"),
+    ]

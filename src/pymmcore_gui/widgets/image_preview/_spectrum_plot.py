@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import matplotlib as mpl
-mpl.use('Qt5Agg')
+
+mpl.use("Qt5Agg")
 import mplcursors  # type: ignore[import-untyped]
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -18,8 +19,7 @@ from matplotlib.ticker import (
     NullFormatter,
     ScalarFormatter,
 )
-from pymmcore_gui._settings import Settings
-from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
+
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -30,6 +30,9 @@ from pymmcore_gui._qt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from pymmcore_gui._settings import Settings
+from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
+
 from ._preview_base import ImagePreviewBase
 
 if TYPE_CHECKING:
@@ -37,12 +40,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-COLOR = 'xkcd:light grey'
+COLOR = "xkcd:light grey"
 Y_AXIS_DECIMAL_PLACES = 1
-mpl.rcParams['text.color'] = COLOR
-mpl.rcParams['axes.labelcolor'] = COLOR
-mpl.rcParams['xtick.color'] = COLOR
-mpl.rcParams['ytick.color'] = COLOR
+mpl.rcParams["text.color"] = COLOR
+mpl.rcParams["axes.labelcolor"] = COLOR
+mpl.rcParams["xtick.color"] = COLOR
+mpl.rcParams["ytick.color"] = COLOR
 
 # Colors of the locked cursors (one per slot, at most 5 locked cursors)
 LOCK_COLORS = (
@@ -80,13 +83,13 @@ class SpectrumPlotPreview(ImagePreviewBase):
         use_with_mda: bool = True,
     ) -> None:
         super().__init__(parent, mmcore, use_with_mda=use_with_mda)
-        default_bg_color = 'xkcd:dark grey'
+        default_bg_color = "xkcd:dark grey"
         self.figure = Figure(facecolor=default_bg_color)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.axes = self.figure.add_subplot(111)
         # Keep the left and bottom margins for axis labels and ticks, while using
         # the otherwise empty space at the top and right for the spectrum itself.
-        self.figure.subplots_adjust(left = 0.95, right=0.99, top=0.985)
+        self.figure.subplots_adjust(left=0.10, right=0.99, top=0.985)
         self.axes.set_facecolor(default_bg_color)
         self.axes.set_xlabel("Pixel")
         self.axes.set_ylabel("Intensity")
@@ -201,8 +204,7 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._line.set_data(x, spectrum)
         self._save_button.setEnabled(True)
         calibrated = (
-            self._wavelengths is not None
-            and self._wavelengths.size == spectrum.size
+            self._wavelengths is not None and self._wavelengths.size == spectrum.size
         )
         self.axes.set_xlabel("Wavelength (nm)" if calibrated else "Pixel")
         self._set_x_unit(calibrated)
@@ -304,9 +306,7 @@ class SpectrumPlotPreview(ImagePreviewBase):
 
     def _on_cursor_toggled(self, on: bool) -> None:
         if on and self._cursor is None:
-            cursor = mplcursors.cursor(
-                self._line, hover=mplcursors.HoverMode.Transient
-            )
+            cursor = mplcursors.cursor(self._line, hover=mplcursors.HoverMode.Transient)
             cursor.connect("add", self._on_cursor_add)
             self._cursor = cursor
         elif not on and self._cursor is not None:
@@ -549,7 +549,7 @@ class SpectrumPlotPreview(ImagePreviewBase):
         return np.arange(size)
 
     def _load_wavelengths(self) -> None:
-        """Read the CCS100 wavelength calibration from file"""
+        """Read the CCS100 wavelength calibration from file."""
         core = self._mmc
         self._wavelengths = None
         if core is None:
@@ -600,4 +600,3 @@ class SpectrumPlotPreview(ImagePreviewBase):
     def _on_property_changed(self, dev: str, prop: str, value: str) -> None:
         if "ccs100" in dev.casefold():
             self._load_wavelengths()
-

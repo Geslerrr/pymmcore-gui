@@ -1,18 +1,20 @@
 from __future__ import annotations
 
-from pymmcore_plus import CMMCorePlus
+from typing import TYPE_CHECKING
 
-from pymmcore_gui._settings import Settings, settings_events
 from pymmcore_gui._qt.QtCore import QSignalBlocker, Signal
 from pymmcore_gui._qt.QtWidgets import (
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
-    QPushButton,
-    QSpinBox,
     QSizePolicy,
+    QSpinBox,
     QWidget,
 )
+from pymmcore_gui._settings import Settings, settings_events
+
+if TYPE_CHECKING:
+    from pymmcore_plus import CMMCorePlus
 
 
 class _ExposureSpinBox(QDoubleSpinBox):
@@ -118,6 +120,91 @@ class ExposureTimeWidget(QWidget):
             )
         except Exception:
             value = self._mmc.getExposure()
+        with QSignalBlocker(self.spin_box):
+            self.set_value(value)
+
+
+class AccumulationNumberWidget(QWidget):
+    """Control the accumulation count on the CCS100 camera."""
+
+    DEVICE = "CCS100"
+    PROPERTY = "Accumulation"
+
+    valueChanged = Signal(int)
+
+    def __init__(
+        self,
+        mmcore: CMMCorePlus,
+        *,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent=parent)
+        self._mmc = mmcore
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self.label = QLabel("Number of scans", self)
+        self.spin_box = QSpinBox(self)
+        self.spin_box.setRange(1, 1_000_000)
+        self.spin_box.setSingleStep(1)
+        self.spin_box.setKeyboardTracking(False)
+        self.spin_box.setMinimumWidth(100)
+        self._sync_from_core()
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+        layout.addWidget(self.label)
+        layout.addWidget(self.spin_box)
+
+        self.spin_box.valueChanged.connect(self._on_value_changed)
+        self._mmc.events.propertyChanged.connect(self._on_property_changed)
+        self._mmc.events.configGroupChanged.connect(self._sync_from_core)
+        self._mmc.events.systemConfigurationLoaded.connect(self._sync_from_core)
+
+    def get_value(self) -> int:
+        """Return the configured number of accumulations."""
+        return self.spin_box.value()
+
+    def set_value(self, value: int) -> None:
+        """Set the displayed number of accumulations."""
+        self.spin_box.setValue(value)
+
+    def _on_value_changed(self, value: int) -> None:
+        self.valueChanged.emit(value)
+        if self._is_ccs100_active():
+            self._mmc.setProperty(self.DEVICE, self.PROPERTY, str(value))
+
+    def _on_property_changed(self, device: str, prop: str, _value: str) -> None:
+        """Refresh only for accumulation changes on the CCS100 camera."""
+        if (
+            device.casefold() == self.DEVICE.casefold()
+            and prop.casefold() == self.PROPERTY.casefold()
+        ):
+            try:
+                value = int(_value)
+            except ValueError:
+                return
+            with QSignalBlocker(self.spin_box):
+                self.set_value(value)
+        elif device.casefold() == "core" and prop.casefold() in {
+            "camera",
+            "cameradevice",
+        }:
+            self._sync_from_core()
+
+    def _is_ccs100_active(self) -> bool:
+        return self._mmc.getCameraDevice().casefold() == self.DEVICE.casefold()
+
+    def _sync_from_core(self) -> None:
+        """Refresh the accumulation count when CCS100 is the active camera."""
+        if not self._is_ccs100_active():
+            self.spin_box.setEnabled(False)
+            return
+        self.spin_box.setEnabled(True)
+        try:
+            value = int(self._mmc.getProperty(self.DEVICE, self.PROPERTY))
+        except Exception:
+            return
         with QSignalBlocker(self.spin_box):
             self.set_value(value)
 

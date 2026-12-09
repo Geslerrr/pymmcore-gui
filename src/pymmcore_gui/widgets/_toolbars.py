@@ -6,8 +6,11 @@ from pymmcore_plus import CMMCorePlus, DeviceType
 from pymmcore_widgets import ShuttersWidget
 
 from pymmcore_gui._qt.QtWidgets import QToolBar, QWidget, QWidgetAction
-from pymmcore_gui.widgets._exposure_time_widget import ExposureTimeWidget, AccumulationNumberWidget
 from pymmcore_gui.widgets._save_image_widget import SaveImageWidget
+from pymmcore_gui.widgets.CustomWidgets._exposure_time_widget import (
+    AccumulationNumberWidget,
+    ExposureTimeWidget,
+)
 
 
 class SaveImageToolBar(QToolBar):
@@ -18,9 +21,8 @@ class SaveImageToolBar(QToolBar):
     ) -> None:
         super().__init__("Save Image", parent)
 
-        self.addWidget(
-            SaveImageWidget(mmc, parent=self)
-        )
+        self.addWidget(SaveImageWidget(mmc, parent=self))
+
 
 class ExposureTimeToolBar(QToolBar):
     """Top toolbar containing the live exposure time control."""

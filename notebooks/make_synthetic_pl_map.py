@@ -17,10 +17,10 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+from pymmcore_gui.widgets._pl_mapping import PLMapConfig, ScanArea, build_mda_sequence
 from useq import MDAEvent
 
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
-from pymmcore_gui.widgets._pl_mapping import PLMapConfig, ScanArea, build_mda_sequence
 
 HERE = Path(__file__).parent
 FWHM_TO_SIGMA = 1 / (2 * np.sqrt(2 * np.log(2)))

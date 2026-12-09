@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Literal, cast, overload
 from weakref import WeakValueDictionary
 
 from pymmcore_plus import CMMCorePlus
-from pymmcore_widgets import ConfigWizard
 from superqt import QIconifyIcon
 
 from pymmcore_gui._qt.QtAds import CDockManager, CDockWidget, SideBarLocation
@@ -27,15 +26,15 @@ from pymmcore_gui._qt.QtWidgets import (
     QToolBar,
     QWidget,
 )
+from pymmcore_gui.widgets.CustomWidgets._custom_menu import CustomMenu
 
 from ._ndv_viewers import NDVViewersManager
 from ._notification_manager import NotificationManager
 from ._settings import Settings
 from .actions import CoreAction, QCoreAction, WidgetAction, WidgetActionInfo
 from .actions._action_info import ActionInfo
-from .widgets._toolbars import ExposureTimeToolBar, OCToolBar, SaveImageToolBar
-from .widgets._custom_menu import CustomMenu
 from .widgets._custom_log import CustomLog
+from .widgets._toolbars import ExposureTimeToolBar, OCToolBar, SaveImageToolBar
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -55,8 +54,8 @@ if TYPE_CHECKING:
     from pymmcore_gui.widgets._about_widget import AboutWidget
     from pymmcore_gui.widgets._exception_log import ExceptionLog
     from pymmcore_gui.widgets._mm_console import MMConsole
-    from pymmcore_gui.widgets._pl_mapping import PLMappingWidget
     from pymmcore_gui.widgets._stage_control import StagesControlWidget
+    from pymmcore_gui.widgets.CustomWidgets._pl_mapping import PLMappingWidget
 
     from ._app import MMQApplication
 
@@ -177,7 +176,6 @@ class MicroManagerGUI(QMainWindow):
         self.setObjectName("MicroManagerGUI")
 
         self._custom_log = CustomLog(self)
-
 
         # Serves to cache created QAction objects so that they can be re-used
         # when the same action is requested multiple times. This is useful to

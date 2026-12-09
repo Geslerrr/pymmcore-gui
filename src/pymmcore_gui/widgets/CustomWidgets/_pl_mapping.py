@@ -34,14 +34,14 @@ from pymmcore_gui._qt.QtWidgets import (
 from pymmcore_gui._settings import Settings
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
 
 logger = logging.getLogger(__name__)
 
 Anchor = Literal["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
-MapMode = Literal["spectro", "piezo"]
+MapMode = Literal["spectro", "piezo", "piezo_only"]
 
 
 @dataclass(frozen=True)
@@ -70,15 +70,26 @@ class PLMapConfig:
     note: str = ""
     # "spectro": sample XY grid x spectro-stage grid (offset / magnification).
     # "piezo": sample XY grid x piezo XY grid (offset 1:1); spectro stays still.
+    # "piezo_only": piezo XY grid only; sample and spectro stages stay still.
     mode: MapMode = "spectro"
     piezo_stage: str = ""
     piezo_area: ScanArea | None = None
+
+    @property
+    def uses_piezo(self) -> bool:
+        """True if the inner scan is the piezo (the Spectro stage stays still)."""
+        return self.mode in ("piezo", "piezo_only")
+
+    @property
+    def moves_sample(self) -> bool:
+        """True if the sample XY stage scans a coarse grid."""
+        return self.mode != "piezo_only"
 
     def inner_scan(self) -> tuple[str, str, ScanArea]:
         """Return (name, stage, area) of the fine scan nested in the sample scan."""
         if self.mode == "spectro":
             return "spectro", self.spectro_stage, self.spectro_area
-        if self.mode != "piezo":
+        if not self.uses_piezo:
             raise ValueError(f"Unknown PL map mode {self.mode!r}")
         if not self.piezo_stage or self.piezo_area is None:
             raise ValueError("Select a piezo XY stage and scan area")
@@ -160,7 +171,7 @@ def build_mda_sequence(
         "mode": config.mode,
         "sample_stage": config.sample_stage,
         "spectro_stage": config.spectro_stage,
-        "sample_area": asdict(config.sample_area),
+        "sample_area": asdict(config.sample_area) if config.moves_sample else None,
         "sample_shape_yx": sample_shape,
         "inner_stage": inner_stage,
         "inner_area": asdict(inner_area),
@@ -317,6 +328,72 @@ def _excitation_properties(mmc: CMMCorePlus, device: str) -> tuple[dict[str, str
     return properties, power
 
 
+class _DarkExcitation:
+    """Switch the excitation source off for a background, and restore it afterwards.
+
+    A shutter device (e.g. a laser whose ``State`` turns emission on/off) is closed;
+    autoshutter is suspended if it would reopen it on ``snapImage``.  Any other device
+    has its power property set to its lowest allowed value (0 unless the device limits
+    forbid it -- many lasers reject a 0 mW setpoint).
+    """
+
+    def __init__(self, mmc: CMMCorePlus, device: str, power_property: str) -> None:
+        self._mmc = mmc
+        self._device = device
+        self._power_property = power_property
+        self._power_to_restore: str | None = None
+        self._shutter_was_open: bool | None = None
+        self._autoshutter_to_restore: bool | None = None
+
+    def apply(self, current_power: str) -> str:
+        """Darken the source and return a description of the dark state."""
+        mmc, device = self._mmc, self._device
+        if mmc.getDeviceType(device) == DeviceType.Shutter:
+            if mmc.getAutoShutter() and mmc.getShutterDevice() == device:
+                self._autoshutter_to_restore = True
+                mmc.setAutoShutter(False)
+            self._shutter_was_open = bool(mmc.getShutterOpen(device))
+            mmc.setShutterOpen(device, False)
+            mmc.waitForDevice(device)
+            return "shutter closed"
+        power = 0.0
+        if mmc.hasPropertyLimits(device, self._power_property):
+            power = max(power, mmc.getPropertyLowerLimit(device, self._power_property))
+        self._power_to_restore = current_power
+        mmc.setProperty(device, self._power_property, _format_number(power))
+        mmc.waitForDevice(device)
+        return _format_number(power)
+
+    def restore(self) -> list[str]:
+        """Restore the original state. Return messages for anything that failed."""
+        errors: list[str] = []
+        mmc, device = self._mmc, self._device
+        steps: list[tuple[str, Callable[[], object]]] = []
+        if self._power_to_restore is not None:
+            power = self._power_to_restore
+            steps.append(
+                (
+                    f"{self._power_property} to {power}",
+                    lambda: mmc.setProperty(device, self._power_property, power),
+                )
+            )
+        if self._shutter_was_open:
+            steps.append(("shutter open", lambda: mmc.setShutterOpen(device, True)))
+        if self._autoshutter_to_restore:
+            steps.append(("autoshutter on", lambda: mmc.setAutoShutter(True)))
+        for what, step in steps:
+            try:
+                step()
+            except Exception as exc:
+                logger.exception("Could not restore excitation %s", what)
+                errors.append(f"Could not restore {device} {what}: {exc}")
+        return errors
+
+
+def _format_number(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
 def _combined_sample_axes(
     sample_x: np.ndarray,
     sample_y: np.ndarray,
@@ -324,8 +401,12 @@ def _combined_sample_axes(
     spectro_y: np.ndarray,
     spectro_start: tuple[float, float],
     magnification: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return output axes and reject duplicate physical positions."""
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Return output axes and the number of duplicate sample-plane positions.
+
+    Spectra taken at a duplicate position overwrite each other in the map image;
+    every spectrum is still kept in the frame records.
+    """
     x_values = np.round(
         sample_x[:, None] + (spectro_x[None, :] - spectro_start[0]) / magnification,
         9,
@@ -343,11 +424,7 @@ def _combined_sample_axes(
         for px in range(spectro_x.size)
         for x, y in ((x_values[sx, px], y_values[sy, py]),)
     }
-    if len(positions) != total:
-        raise ValueError(
-            "Sample and spectrometer scans contain duplicate sample-plane positions"
-        )
-    return np.unique(x_values), np.unique(y_values)
+    return np.unique(x_values), np.unique(y_values), total - len(positions)
 
 
 class _PLMapWorker(QThread):
@@ -356,6 +433,7 @@ class _PLMapWorker(QThread):
     progressChanged = Signal(int, int)
     statusChanged = Signal(str)
     failed = Signal(str)
+    warning = Signal(str)
 
     def __init__(self, mmc: CMMCorePlus, config: PLMapConfig) -> None:
         super().__init__()
@@ -375,8 +453,8 @@ class _PLMapWorker(QThread):
         try:
             cfg = self._config
             inner_name, inner_stage, inner_area = cfg.inner_scan()
-            piezo_mode = cfg.mode == "piezo"
-            if cfg.sample_stage == inner_stage:
+            piezo_mode = cfg.uses_piezo
+            if cfg.moves_sample and cfg.sample_stage == inner_stage:
                 raise ValueError(
                     f"Sample and {inner_name.capitalize()} must be different XY stages"
                 )
@@ -398,16 +476,29 @@ class _PLMapWorker(QThread):
                 self._mmc, cfg.excitation_device
             )
             integrated_scans = max(1, int(cfg.integrated_scans))
-            sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
+            if cfg.moves_sample:
+                sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
+                sample_center = (float(sample_xy[0]), float(sample_xy[1]))
+            else:
+                # The sample stage stays put; its position is only recorded.
+                fixed_xy = (
+                    _optional_xy(self._mmc, cfg.sample_stage)
+                    if cfg.sample_stage != inner_stage
+                    else None
+                )
+                sample_center = fixed_xy if fixed_xy is not None else (0.0, 0.0)
             inner_xy = self._mmc.getXYPosition(inner_stage)
-            sample_center = (float(sample_xy[0]), float(sample_xy[1]))
             inner_center = (float(inner_xy[0]), float(inner_xy[1]))
             spectro_center: tuple[float, float] | None = inner_center
             if piezo_mode:
                 spectro_center = _optional_xy(self._mmc, cfg.spectro_stage)
-            sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
+            if cfg.moves_sample:
+                sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
+            else:
+                sample_x = np.array([sample_center[0]])
+                sample_y = np.array([sample_center[1]])
             inner_x, inner_y = scan_axes(inner_area, inner_center)
-            output_x, output_y = _combined_sample_axes(
+            output_x, output_y, duplicates = _combined_sample_axes(
                 sample_x,
                 sample_y,
                 inner_x,
@@ -415,6 +506,15 @@ class _PLMapWorker(QThread):
                 inner_center,
                 inner_scale,
             )
+            if duplicates:
+                message = (
+                    f"Sample and {inner_name} scans overlap: {duplicates} spectra "
+                    "share a sample-plane position with another spectrum and will "
+                    "overwrite it in the map image (all spectra are kept in the "
+                    "frame records)"
+                )
+                logger.warning(message)
+                self.warning.emit(message)
             inner_shape = (len(inner_y), len(inner_x))
             sequence = build_mda_sequence(
                 cfg,
@@ -443,6 +543,7 @@ class _PLMapWorker(QThread):
                 "objective_label": objective_label,
                 "objective_magnification": magnification,
                 "sample_stage": cfg.sample_stage,
+                "sample_stage_moved": cfg.moves_sample,
                 "spectro_stage": cfg.spectro_stage,
                 "sample_center_um": sample_center,
                 "spectro_center_um": spectro_center,
@@ -480,9 +581,10 @@ class _PLMapWorker(QThread):
                 if self._cancel.is_set():
                     current_status = "canceled"
                     break
-                start_positions[cfg.sample_stage] = sample_center
-                self._mmc.setXYPosition(cfg.sample_stage, sample_px, sample_py)
-                self._mmc.waitForDevice(cfg.sample_stage)
+                if cfg.moves_sample:
+                    start_positions[cfg.sample_stage] = sample_center
+                    self._mmc.setXYPosition(cfg.sample_stage, sample_px, sample_py)
+                    self._mmc.waitForDevice(cfg.sample_stage)
                 for py, px, inner_px, inner_py in _scan_order(
                     inner_x, inner_y, inner_area.anchor
                 ):
@@ -537,9 +639,10 @@ class _PLBackgroundWorker(QThread):
     """Acquire one background spectrum per Spectro stage position.
 
     Only the Spectro stage moves; in piezo mode it stays where it is and a
-    single background (number 0) is taken.  The excitation power is set to zero for the
-    scan and restored afterwards.  Spectra are numbered row-major over the
-    Spectro grid, matching `data/background_number` of maps in the same file.
+    single background (number 0) is taken.  The excitation source is switched off
+    for the scan (see `_DarkExcitation`) and restored afterwards.  Spectra are
+    numbered row-major over the Spectro grid, matching `data/background_number` of
+    maps in the same file.
     """
 
     progressChanged = Signal(int, int)
@@ -562,8 +665,7 @@ class _PLBackgroundWorker(QThread):
         cfg = self._config
         spectro_center: tuple[float, float] | None = None
         stage_moved = False
-        power_property = _EXCITATION_POWER_PROPERTY
-        power_to_restore: str | None = None
+        dark: _DarkExcitation | None = None
         try:
             excitation_properties, excitation_power = _excitation_properties(
                 self._mmc, cfg.excitation_device
@@ -574,7 +676,7 @@ class _PLBackgroundWorker(QThread):
                 if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
             )
             integrated_scans = max(1, int(cfg.integrated_scans))
-            piezo_mode = cfg.mode == "piezo"
+            piezo_mode = cfg.uses_piezo
             points: list[tuple[int, int, float, float]]
             if piezo_mode:
                 position = _optional_xy(self._mmc, cfg.spectro_stage)
@@ -595,6 +697,9 @@ class _PLBackgroundWorker(QThread):
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
             wavelengths = _wavelength_axis(pixel_width)
+            # Darken only once the settings are known to be usable.
+            dark = _DarkExcitation(self._mmc, cfg.excitation_device, power_property)
+            dark_state = dark.apply(excitation_power)
             metadata = {
                 "kind": "pl_background",
                 "sample_name": cfg.sample_name,
@@ -602,7 +707,7 @@ class _PLBackgroundWorker(QThread):
                 "camera_label": camera,
                 "excitation_device": cfg.excitation_device,
                 "excitation_power_before": excitation_power,
-                "excitation_power_during": "0",
+                "excitation_power_during": dark_state,
                 "excitation_power_property": power_property,
                 "excitation_device_properties": excitation_properties,
                 "exposure_ms": cfg.exposure_ms,
@@ -624,9 +729,6 @@ class _PLBackgroundWorker(QThread):
             writer.start(
                 np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
             )
-            power_to_restore = excitation_power
-            self._mmc.setProperty(cfg.excitation_device, power_property, 0)
-            self._mmc.waitForDevice(cfg.excitation_device)
             done = 0
             for py, px, spectro_px, spectro_py in points:
                 if self._cancel.is_set():
@@ -650,20 +752,11 @@ class _PLBackgroundWorker(QThread):
         finally:
             if stage_moved and spectro_center is not None:
                 _return_stage(self._mmc, cfg.spectro_stage, spectro_center)
-            if power_to_restore is not None:
-                try:
-                    self._mmc.setProperty(
-                        cfg.excitation_device, power_property, power_to_restore
-                    )
-                except Exception as exc:
-                    logger.exception("Could not restore excitation power")
-                    message = (
-                        f"Could not restore {cfg.excitation_device} "
-                        f"{power_property} to {power_to_restore}: {exc}"
-                    )
-                    error = f"{error}; {message}" if error else message
-                    current_status = "error"
-                    self.failed.emit(error)
+            if dark is not None and (restore_errors := dark.restore()):
+                message = "; ".join(restore_errors)
+                error = f"{error}; {message}" if error else message
+                current_status = "error"
+                self.failed.emit(error)
             if writer is not None:
                 writer.close(current_status, error)
             self.statusChanged.emit(current_status)
@@ -726,13 +819,17 @@ class PLMappingWidget(QWidget):
         self._mmc = mmcore or CMMCorePlus.instance()
         self._worker: _PLMapWorker | _PLBackgroundWorker | None = None
         self._task = "Mapping"
+        self._warning = ""
         self.mode = QComboBox(self)
         self.mode.addItem("Sample + Spectro", "spectro")
         self.mode.addItem("Sample + Piezo (high accuracy)", "piezo")
+        self.mode.addItem("Piezo only", "piezo_only")
         self.mode.setToolTip(
             "Sample + Spectro: XY stage grid with a Spectro stage grid at each "
             "position.\nSample + Piezo: XY stage coarse grid with a piezo XY "
-            "fine grid at each position; the Spectro stage stays still."
+            "fine grid at each position; the Spectro stage stays still.\n"
+            "Piezo only: a single piezo XY grid; the Sample and Spectro stages "
+            "stay still."
         )
         self.sample_group = _StageScanGroup("Sample scan", self)
         self.spectro_group = _StageScanGroup("Spectro scan", self)
@@ -826,18 +923,21 @@ class PLMappingWidget(QWidget):
             self.excitation.setCurrentText(previous_excitation)
 
     def current_mode(self) -> MapMode:
-        """Return the selected map mode ("spectro" or "piezo")."""
-        return "piezo" if self.mode.currentData() == "piezo" else "spectro"
+        """Return the selected map mode ("spectro", "piezo" or "piezo_only")."""
+        data = self.mode.currentData()
+        return data if data in ("piezo", "piezo_only") else "spectro"
 
     def _on_mode_changed(self, *_: object) -> None:
-        piezo = self.current_mode() == "piezo"
+        mode = self.current_mode()
+        piezo = mode != "spectro"
+        self.sample_group.setVisible(mode != "piezo_only")
         self.spectro_group.setVisible(not piezo)
         self.piezo_group.setVisible(piezo)
         self.background_button.setToolTip(
             "Take one background spectrum at the current Spectro position with "
-            "the excitation power set to 0 (background number 0)"
+            "the excitation switched off (background number 0)"
             if piezo
-            else "Scan only the Spectro stage with the excitation power set to 0 "
+            else "Scan only the Spectro stage with the excitation switched off "
             "and save one numbered background spectrum per Spectro position"
         )
 
@@ -850,13 +950,13 @@ class PLMappingWidget(QWidget):
 
     def _configuration(self) -> PLMapConfig:
         mode = self.current_mode()
-        inner_group = self.piezo_group if mode == "piezo" else self.spectro_group
-        if not self.sample_group.stage.currentText():
+        inner_group = self.spectro_group if mode == "spectro" else self.piezo_group
+        if mode != "piezo_only" and not self.sample_group.stage.currentText():
             raise ValueError("Select a sample XY stage")
         if not inner_group.stage.currentText():
             raise ValueError(
                 "Select a piezo XY stage"
-                if mode == "piezo"
+                if mode != "spectro"
                 else "Load both XY stages before starting a map"
             )
         if not self.excitation.currentText():
@@ -886,7 +986,7 @@ class PLMappingWidget(QWidget):
         """Validate settings and begin a background acquisition."""
         try:
             config = self._configuration()
-            if config.sample_stage == config.inner_scan()[1]:
+            if config.moves_sample and config.sample_stage == config.inner_scan()[1]:
                 raise ValueError("Choose two different XY stages")
         except (ValueError, FileExistsError) as exc:
             self.status.setText(str(exc))
@@ -913,6 +1013,9 @@ class PLMappingWidget(QWidget):
         worker.progressChanged.connect(self._on_progress)
         worker.failed.connect(self._on_failed)
         worker.statusChanged.connect(self._on_finished)
+        if isinstance(worker, _PLMapWorker):
+            worker.warning.connect(self._on_warning)
+        self._warning = ""
         self._worker = worker
         self._task = task
         self._set_acquiring(True)
@@ -929,12 +1032,17 @@ class PLMappingWidget(QWidget):
         self.progress.setMaximum(total)
         self.progress.setValue(done)
 
+    def _on_warning(self, message: str) -> None:
+        self._warning = message
+        self.status.setText(f"{self._task} in progress. Warning: {message}")
+
     def _on_finished(self, status: str) -> None:
         self._set_acquiring(False)
+        suffix = f" (warning: {self._warning})" if self._warning else ""
         if status == "complete":
-            self.status.setText(f"{self._task} complete")
+            self.status.setText(f"{self._task} complete{suffix}")
         elif status == "canceled":
-            self.status.setText(f"{self._task} canceled")
+            self.status.setText(f"{self._task} canceled{suffix}")
         elif status == "error" and not self.status.text().startswith("Error:"):
             self.status.setText(f"{self._task} failed")
 

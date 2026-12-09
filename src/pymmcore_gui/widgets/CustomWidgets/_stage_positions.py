@@ -2,14 +2,21 @@ from __future__ import annotations
 
 from pymmcore_plus import CMMCorePlus, DeviceType
 
-from pymmcore_gui._qt.QtGui import QColor, QIcon, QPixmap
 from pymmcore_gui._qt.QtCore import Qt
+from pymmcore_gui._qt.QtGui import QColor, QIcon, QPixmap
 from pymmcore_gui._qt.QtWidgets import (
-    QColorDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QColorDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
 )
 from pymmcore_gui._settings import Settings
-
 
 # Positions are in µm; 4 decimals (0.1 nm) is finer than any stage resolves and
 # hides float noise such as 0.600000000001.
@@ -35,7 +42,9 @@ def _format_position(position: object) -> str:
 class StagePositionsWidget(QWidget):
     """Save named, colored stage positions and return to them later."""
 
-    def __init__(self, *, parent: QWidget | None = None, mmcore: CMMCorePlus | None = None) -> None:
+    def __init__(
+        self, *, parent: QWidget | None = None, mmcore: CMMCorePlus | None = None
+    ) -> None:
         super().__init__(parent)
         self._mmc = mmcore or CMMCorePlus.instance()
         self._mmc.events.systemConfigurationLoaded.connect(self._refresh_stages)
@@ -105,9 +114,15 @@ class StagePositionsWidget(QWidget):
 
     def _save(self) -> None:
         name = self._name.text().strip()
-        stages = [self._stage_list.item(i).text() for i in range(self._stage_list.count()) if self._stage_list.item(i).checkState() == Qt.CheckState.Checked]
+        stages = [
+            self._stage_list.item(i).text()
+            for i in range(self._stage_list.count())
+            if self._stage_list.item(i).checkState() == Qt.CheckState.Checked
+        ]
         if not name or not stages:
-            QMessageBox.information(self, "Save position", "Enter a name and check at least one stage.")
+            QMessageBox.information(
+                self, "Save position", "Enter a name and check at least one stage."
+            )
             return
         try:
             positions = {}
@@ -116,21 +131,23 @@ class StagePositionsWidget(QWidget):
                     xy = self._mmc.getXYPosition(stage)
                     positions[stage] = [round(v, _DECIMALS) for v in xy]
                 else:
-                    positions[stage] = [
-                        round(self._mmc.getPosition(stage), _DECIMALS)
-                    ]
+                    positions[stage] = [round(self._mmc.getPosition(stage), _DECIMALS)]
         except Exception as e:
             QMessageBox.warning(self, "Save position", str(e))
             return
         settings = Settings.instance()
-        settings.saved_stage_positions.append({"name": name, "positions": positions, "color": self._color.name()})
+        settings.saved_stage_positions.append(
+            {"name": name, "positions": positions, "color": self._color.name()}
+        )
         settings.flush()
         self._refresh_positions()
 
     def _refresh_positions(self) -> None:
         self._list.clear()
         for index, saved in enumerate(Settings.instance().saved_stage_positions):
-            positions = saved.get("positions", {saved.get("stage", ""): saved.get("position", [])})
+            positions = saved.get(
+                "positions", {saved.get("stage", ""): saved.get("position", [])}
+            )
             label = ", ".join(
                 f"{stage}: {_format_position(position)}"
                 for stage, position in positions.items()
@@ -145,10 +162,14 @@ class StagePositionsWidget(QWidget):
             return
         saved = Settings.instance().saved_stage_positions[item.data(256)]
         try:
-            positions = saved.get("positions", {saved.get("stage", ""): saved.get("position", [])})
+            positions = saved.get(
+                "positions", {saved.get("stage", ""): saved.get("position", [])}
+            )
             for stage, position in positions.items():
                 if stage in self._mmc.getLoadedDevicesOfType(DeviceType.XYStage):
-                    self._mmc.setXYPosition(stage, float(position[0]), float(position[1]))
+                    self._mmc.setXYPosition(
+                        stage, float(position[0]), float(position[1])
+                    )
                 else:
                     self._mmc.setPosition(stage, float(position[0]))
                 self._mmc.waitForDevice(stage)

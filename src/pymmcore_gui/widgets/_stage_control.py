@@ -45,7 +45,7 @@ class _Group(QGroupBox):
             self._drag_start is not None
             and event.buttons() & Qt.MouseButton.LeftButton
             and (event.position().toPoint() - self._drag_start).manhattanLength()
-            >=  QApplication.startDragDistance()
+            >= QApplication.startDragDistance()
         ):
             drag = QDrag(self)
             mime = QMimeData()
@@ -60,7 +60,11 @@ class _Group(QGroupBox):
 
     def dropEvent(self, event) -> None:
         source = event.mimeData().text()
-        if source and source != self._stage_name and callable(self.parent()._reorder_stages):
+        if (
+            source
+            and source != self._stage_name
+            and callable(self.parent()._reorder_stages)
+        ):
             self.parent()._reorder_stages(source, self._stage_name)
             event.acceptProposedAction()
 
@@ -91,12 +95,20 @@ class StagesControlWidget(QWidget):
         self._on_cfg_loaded()
 
     def _stage_names(self) -> list[str]:
-        names = list(chain(
-            self._mmc.getLoadedDevicesOfType(DeviceType.XYStage),  # pyright: ignore [reportArgumentType]
-            self._mmc.getLoadedDevicesOfType(DeviceType.Stage),  # pyright: ignore [reportArgumentType]
-        ))
+        names = list(
+            chain(
+                self._mmc.getLoadedDevicesOfType(DeviceType.XYStage),  # pyright: ignore [reportArgumentType]
+                self._mmc.getLoadedDevicesOfType(DeviceType.Stage),  # pyright: ignore [reportArgumentType]
+            )
+        )
         order = Settings.instance().stage_control_order
-        return sorted(names, key=lambda name: (order.index(name) if name in order else len(order), names.index(name)))
+        return sorted(
+            names,
+            key=lambda name: (
+                order.index(name) if name in order else len(order),
+                names.index(name),
+            ),
+        )
 
     def _on_cfg_loaded(self) -> None:
         self._clear()
@@ -174,11 +186,15 @@ class StagesControlWidget(QWidget):
             visible = sub.addAction("Visible")
             visible.setCheckable(True)
             visible.setChecked(name not in settings.stage_control_hidden)
-            visible.toggled.connect(lambda checked, n=name: self._set_visible(n, checked))
+            visible.toggled.connect(
+                lambda checked, n=name: self._set_visible(n, checked)
+            )
             nanometers = sub.addAction("Use nanometers")
             nanometers.setCheckable(True)
             nanometers.setChecked(name in settings.stage_control_nm)
-            nanometers.toggled.connect(lambda checked, n=name: self._set_nanometers(n, checked))
+            nanometers.toggled.connect(
+                lambda checked, n=name: self._set_nanometers(n, checked)
+            )
             pos = names.index(name)
             if pos:
                 sub.addAction("Move up", lambda n=name: self._move(n, -1))
@@ -208,18 +224,32 @@ class StagesControlWidget(QWidget):
         stage._step.setSuffix(" nm")
         stage._step.setToolTip("Set step size in nm")
         stage._move_btns.moveRequested.disconnect(stage._on_move_requested)
-        stage._move_btns.moveRequested.connect(lambda x, y, s=stage: self._move_nm_relative(s, x, y))
-        stage._stage_controller.moveFinished.disconnect(stage._update_position_from_core)
+        stage._move_btns.moveRequested.connect(
+            lambda x, y, s=stage: self._move_nm_relative(s, x, y)
+        )
+        stage._stage_controller.moveFinished.disconnect(
+            stage._update_position_from_core
+        )
+
         def move_finished_cb(s=stage):
             return self._update_nm_position(s)
+
         stage._stage_controller.moveFinished.connect(move_finished_cb)
-        self._nm_connections.append((stage._stage_controller.moveFinished, move_finished_cb))
-        event = self._mmc.events.XYStagePositionChanged if stage._is_2axis else self._mmc.events.stagePositionChanged
+        self._nm_connections.append(
+            (stage._stage_controller.moveFinished, move_finished_cb)
+        )
+        event = (
+            self._mmc.events.XYStagePositionChanged
+            if stage._is_2axis
+            else self._mmc.events.stagePositionChanged
+        )
+
         # StageWidget does not subscribe to these signals in every supported
         # pymmcore-widgets version. If it does, our later connection converts
         # its displayed value after the standard micrometer refresh.
         def position_changed_cb(*args, s=stage):
             return self._update_nm_position(s)
+
         event.connect(position_changed_cb)
         self._nm_connections.append((event, position_changed_cb))
         self._update_nm_position(stage)
