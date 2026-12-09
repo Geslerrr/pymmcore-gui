@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 Anchor = Literal["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
+MapMode = Literal["spectro", "piezo"]
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,21 @@ class PLMapConfig:
     sample_name: str = ""
     integrated_scans: int = 1
     note: str = ""
+    # "spectro": sample XY grid x spectro-stage grid (offset / magnification).
+    # "piezo": sample XY grid x piezo XY grid (offset 1:1); spectro stays still.
+    mode: MapMode = "spectro"
+    piezo_stage: str = ""
+    piezo_area: ScanArea | None = None
+
+    def inner_scan(self) -> tuple[str, str, ScanArea]:
+        """Return (name, stage, area) of the fine scan nested in the sample scan."""
+        if self.mode == "spectro":
+            return "spectro", self.spectro_stage, self.spectro_area
+        if self.mode != "piezo":
+            raise ValueError(f"Unknown PL map mode {self.mode!r}")
+        if not self.piezo_stage or self.piezo_area is None:
+            raise ValueError("Select a piezo XY stage and scan area")
+        return "piezo", self.piezo_stage, self.piezo_area
 
 
 def _axis_coordinates(
@@ -134,18 +150,24 @@ def _scan_order(
 def build_mda_sequence(
     config: PLMapConfig,
     sample_shape: tuple[int, int],
-    spectro_shape: tuple[int, int],
+    inner_shape: tuple[int, int],
     integrated_scans: int = 1,
 ) -> MDASequence:
     """Create a useq sequence with mapping parameters and integration count."""
-    details = {
+    inner_name, inner_stage, inner_area = config.inner_scan()
+    details: dict[str, object] = {
         "kind": "nested_pl_map",
+        "mode": config.mode,
         "sample_stage": config.sample_stage,
         "spectro_stage": config.spectro_stage,
         "sample_area": asdict(config.sample_area),
-        "spectro_area": asdict(config.spectro_area),
         "sample_shape_yx": sample_shape,
-        "spectro_shape_yx": spectro_shape,
+        "inner_stage": inner_stage,
+        "inner_area": asdict(inner_area),
+        "inner_shape_yx": inner_shape,
+        f"{inner_name}_stage": inner_stage,
+        f"{inner_name}_area": asdict(inner_area),
+        f"{inner_name}_shape_yx": inner_shape,
         "exposure_ms": config.exposure_ms,
         "integrated_scans": integrated_scans,
         "excitation_device": config.excitation_device,
@@ -153,10 +175,10 @@ def build_mda_sequence(
     }
     return MDASequence(
         grid_plan=GridWidthHeight(
-            width=config.spectro_area.width_um,
-            height=config.spectro_area.height_um,
-            fov_width=config.spectro_area.step_um,
-            fov_height=config.spectro_area.step_um,
+            width=inner_area.width_um,
+            height=inner_area.height_um,
+            fov_width=inner_area.step_um,
+            fov_height=inner_area.step_um,
         ),
         metadata={"pymmcore_gui": details},
     )
@@ -176,6 +198,14 @@ def _acquire_spectrum(mmc: CMMCorePlus, integrated_scans: int) -> np.ndarray:
         spectrum_sum = frame.copy() if spectrum_sum is None else spectrum_sum + frame
     assert spectrum_sum is not None
     return spectrum_sum
+
+
+def _optional_xy(mmc: CMMCorePlus, stage: str) -> tuple[float, float] | None:
+    """Return a stage's XY position, or None if no stage is selected."""
+    if not stage:
+        return None
+    x, y = mmc.getXYPosition(stage)
+    return (float(x), float(y))
 
 
 def _return_stage(mmc: CMMCorePlus, stage: str, position: tuple[float, float]) -> None:
@@ -344,36 +374,57 @@ class _PLMapWorker(QThread):
         start_positions: dict[str, tuple[float, float]] = {}
         try:
             cfg = self._config
-            if cfg.sample_stage == cfg.spectro_stage:
-                raise ValueError("Sample and Spectro must be different XY stages")
-            objective_label = _objective_label(self._mmc)
-            magnification = _magnification_from_label(objective_label)
+            inner_name, inner_stage, inner_area = cfg.inner_scan()
+            piezo_mode = cfg.mode == "piezo"
+            if cfg.sample_stage == inner_stage:
+                raise ValueError(
+                    f"Sample and {inner_name.capitalize()} must be different XY stages"
+                )
+            magnification: float | None
+            if piezo_mode:
+                # The piezo moves the sample itself: offsets are used 1:1 and the
+                # objective is recorded only when it can be determined.
+                try:
+                    objective_label = _objective_label(self._mmc)
+                    magnification = _magnification_from_label(objective_label)
+                except ValueError:
+                    objective_label, magnification = "", None
+                inner_scale = 1.0
+            else:
+                objective_label = _objective_label(self._mmc)
+                magnification = _magnification_from_label(objective_label)
+                inner_scale = magnification
             excitation_properties, excitation_power = _excitation_properties(
                 self._mmc, cfg.excitation_device
             )
             integrated_scans = max(1, int(cfg.integrated_scans))
             sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
-            spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
+            inner_xy = self._mmc.getXYPosition(inner_stage)
             sample_center = (float(sample_xy[0]), float(sample_xy[1]))
-            spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
+            inner_center = (float(inner_xy[0]), float(inner_xy[1]))
+            spectro_center: tuple[float, float] | None = inner_center
+            if piezo_mode:
+                spectro_center = _optional_xy(self._mmc, cfg.spectro_stage)
             sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
-            spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
+            inner_x, inner_y = scan_axes(inner_area, inner_center)
             output_x, output_y = _combined_sample_axes(
                 sample_x,
                 sample_y,
-                spectro_x,
-                spectro_y,
-                spectro_center,
-                magnification,
+                inner_x,
+                inner_y,
+                inner_center,
+                inner_scale,
             )
+            inner_shape = (len(inner_y), len(inner_x))
             sequence = build_mda_sequence(
                 cfg,
                 (len(sample_y), len(sample_x)),
-                (len(spectro_y), len(spectro_x)),
+                inner_shape,
                 integrated_scans,
             )
-            total = len(sample_x) * len(sample_y) * len(spectro_x) * len(spectro_y)
-            spectro_shape = (len(spectro_y), len(spectro_x))
+            total = len(sample_x) * len(sample_y) * len(inner_x) * len(inner_y)
+            # Backgrounds depend on the spectro position; it is fixed in piezo mode.
+            spectro_shape = (1, 1) if piezo_mode else inner_shape
             self._mmc.setExposure(cfg.exposure_ms)
             camera = str(self._mmc.getCameraDevice())
             pixel_width = int(self._mmc.getImageWidth())
@@ -396,19 +447,28 @@ class _PLMapWorker(QThread):
                 "sample_center_um": sample_center,
                 "spectro_center_um": spectro_center,
                 "spectro_grid_shape": spectro_shape,
+                "map_mode": cfg.mode,
+                "inner_stage": inner_stage,
+                "inner_center_um": inner_center,
+                "inner_offset_scale": inner_scale,
                 "wavelength_calibration_file": str(
                     _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
                 ),
             }
+            if piezo_mode:
+                metadata["piezo_stage"] = inner_stage
+                metadata["piezo_center_um"] = inner_center
+                metadata["piezo_area"] = asdict(inner_area)
             writer = HDF5PLMapWriter(
                 cfg.output_path,
                 x_um=output_x,
                 y_um=output_y,
                 sequence=sequence,
                 metadata=metadata,
-                magnification=magnification,
-                spectro_start_um=spectro_center,
+                magnification=inner_scale,
+                spectro_start_um=inner_center,
                 spectro_shape=spectro_shape,
+                inner_name=inner_name,
             )
             writer.start(
                 np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
@@ -423,27 +483,27 @@ class _PLMapWorker(QThread):
                 start_positions[cfg.sample_stage] = sample_center
                 self._mmc.setXYPosition(cfg.sample_stage, sample_px, sample_py)
                 self._mmc.waitForDevice(cfg.sample_stage)
-                for py, px, spectro_px, spectro_py in _scan_order(
-                    spectro_x, spectro_y, cfg.spectro_area.anchor
+                for py, px, inner_px, inner_py in _scan_order(
+                    inner_x, inner_y, inner_area.anchor
                 ):
                     if self._cancel.is_set():
                         current_status = "canceled"
                         break
-                    start_positions[cfg.spectro_stage] = spectro_center
-                    self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
-                    self._mmc.waitForDevice(cfg.spectro_stage)
+                    start_positions[inner_stage] = inner_center
+                    self._mmc.setXYPosition(inner_stage, inner_px, inner_py)
+                    self._mmc.waitForDevice(inner_stage)
                     spectrum_sum = _acquire_spectrum(self._mmc, integrated_scans)
                     event = MDAEvent(
                         index={
                             "sample_y": sy,
                             "sample_x": sx,
-                            "spectro_y": py,
-                            "spectro_x": px,
+                            f"{inner_name}_y": py,
+                            f"{inner_name}_x": px,
                         },
                         exposure=cfg.exposure_ms,
                         metadata={
                             "sample_position_um": (sample_px, sample_py),
-                            "spectro_position_um": (spectro_px, spectro_py),
+                            f"{inner_name}_position_um": (inner_px, inner_py),
                             "excitation_device": cfg.excitation_device,
                             "integrated_scans": integrated_scans,
                         },
@@ -453,8 +513,9 @@ class _PLMapWorker(QThread):
                         sample_index=(sy, sx),
                         spectro_index=(py, px),
                         sample_position=(sample_px, sample_py),
-                        spectro_position=(spectro_px, spectro_py),
+                        spectro_position=(inner_px, inner_py),
                         event=event,
+                        background_index=(0, 0) if piezo_mode else None,
                     )
                     done += 1
                     self.progressChanged.emit(done, total)
@@ -475,7 +536,8 @@ class _PLMapWorker(QThread):
 class _PLBackgroundWorker(QThread):
     """Acquire one background spectrum per Spectro stage position.
 
-    Only the Spectro stage moves.  The excitation power is set to zero for the
+    Only the Spectro stage moves; in piezo mode it stays where it is and a
+    single background (number 0) is taken.  The excitation power is set to zero for the
     scan and restored afterwards.  Spectra are numbered row-major over the
     Spectro grid, matching `data/background_number` of maps in the same file.
     """
@@ -512,11 +574,22 @@ class _PLBackgroundWorker(QThread):
                 if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
             )
             integrated_scans = max(1, int(cfg.integrated_scans))
-            spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
-            spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
-            spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
-            spectro_shape = (len(spectro_y), len(spectro_x))
-            total = spectro_shape[0] * spectro_shape[1]
+            piezo_mode = cfg.mode == "piezo"
+            points: list[tuple[int, int, float, float]]
+            if piezo_mode:
+                position = _optional_xy(self._mmc, cfg.spectro_stage)
+                x0, y0 = position if position is not None else (math.nan, math.nan)
+                points = [(0, 0, x0, y0)]
+                spectro_shape = (1, 1)
+            else:
+                spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
+                spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
+                spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
+                spectro_shape = (len(spectro_y), len(spectro_x))
+                points = list(
+                    _scan_order(spectro_x, spectro_y, cfg.spectro_area.anchor)
+                )
+            total = len(points)
             self._mmc.setExposure(cfg.exposure_ms)
             camera = str(self._mmc.getCameraDevice())
             pixel_width = int(self._mmc.getImageWidth())
@@ -534,9 +607,12 @@ class _PLBackgroundWorker(QThread):
                 "excitation_device_properties": excitation_properties,
                 "exposure_ms": cfg.exposure_ms,
                 "integrated_scans": integrated_scans,
+                "map_mode": cfg.mode,
                 "spectro_stage": cfg.spectro_stage,
-                "spectro_center_um": spectro_center,
-                "spectro_area": asdict(cfg.spectro_area),
+                "spectro_center_um": (
+                    (points[0][2], points[0][3]) if piezo_mode else spectro_center
+                ),
+                "spectro_area": None if piezo_mode else asdict(cfg.spectro_area),
                 "spectro_grid_shape": spectro_shape,
                 "wavelength_calibration_file": str(
                     _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
@@ -552,15 +628,14 @@ class _PLBackgroundWorker(QThread):
             self._mmc.setProperty(cfg.excitation_device, power_property, 0)
             self._mmc.waitForDevice(cfg.excitation_device)
             done = 0
-            for py, px, spectro_px, spectro_py in _scan_order(
-                spectro_x, spectro_y, cfg.spectro_area.anchor
-            ):
+            for py, px, spectro_px, spectro_py in points:
                 if self._cancel.is_set():
                     current_status = "canceled"
                     break
-                stage_moved = True
-                self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
-                self._mmc.waitForDevice(cfg.spectro_stage)
+                if not piezo_mode:
+                    stage_moved = True
+                    self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
+                    self._mmc.waitForDevice(cfg.spectro_stage)
                 writer.write(
                     _acquire_spectrum(self._mmc, integrated_scans),
                     spectro_index=(py, px),
@@ -595,12 +670,20 @@ class _PLBackgroundWorker(QThread):
 
 
 class _StageScanGroup(QGroupBox):
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        parent: QWidget | None = None,
+        *,
+        width_um: float = 10.0,
+        height_um: float = 10.0,
+        step_um: float = 1.0,
+    ) -> None:
         super().__init__(title, parent)
         self.stage = QComboBox(self)
-        self.width = self._spin(10.0)
-        self.height = self._spin(10.0)
-        self.step = self._spin(1.0)
+        self.width = self._spin(width_um)
+        self.height = self._spin(height_um)
+        self.step = self._spin(step_um)
         self.anchor = QComboBox(self)
         self.anchor.addItems(
             ["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
@@ -643,8 +726,19 @@ class PLMappingWidget(QWidget):
         self._mmc = mmcore or CMMCorePlus.instance()
         self._worker: _PLMapWorker | _PLBackgroundWorker | None = None
         self._task = "Mapping"
+        self.mode = QComboBox(self)
+        self.mode.addItem("Sample + Spectro", "spectro")
+        self.mode.addItem("Sample + Piezo (high accuracy)", "piezo")
+        self.mode.setToolTip(
+            "Sample + Spectro: XY stage grid with a Spectro stage grid at each "
+            "position.\nSample + Piezo: XY stage coarse grid with a piezo XY "
+            "fine grid at each position; the Spectro stage stays still."
+        )
         self.sample_group = _StageScanGroup("Sample scan", self)
         self.spectro_group = _StageScanGroup("Spectro scan", self)
+        self.piezo_group = _StageScanGroup(
+            "Piezo scan", self, width_um=1.0, height_um=1.0, step_um=0.1
+        )
         self.excitation = QComboBox(self)
         self.sample_name = QLineEdit(self)
         self.sample_name.setPlaceholderText("P2137")
@@ -669,10 +763,6 @@ class PLMappingWidget(QWidget):
         self.browse_button = QPushButton("Browse…", self)
         self.start_button = QPushButton("Start mapping", self)
         self.background_button = QPushButton("Get background", self)
-        self.background_button.setToolTip(
-            "Scan only the Spectro stage with the excitation power set to 0 and "
-            "save one numbered background spectrum per Spectro position"
-        )
         self.cancel_button = QPushButton("Cancel", self)
         self.cancel_button.setEnabled(False)
         self.progress = QProgressBar(self)
@@ -692,9 +782,13 @@ class PLMappingWidget(QWidget):
         buttons.addWidget(self.start_button)
         buttons.addWidget(self.background_button)
         buttons.addWidget(self.cancel_button)
+        mode_row = QFormLayout()
+        mode_row.addRow("Map mode", self.mode)
         layout = QVBoxLayout(self)
+        layout.addLayout(mode_row)
         layout.addWidget(self.sample_group)
         layout.addWidget(self.spectro_group)
+        layout.addWidget(self.piezo_group)
         layout.addLayout(form)
         layout.addLayout(buttons)
         layout.addWidget(self.progress)
@@ -704,6 +798,8 @@ class PLMappingWidget(QWidget):
         self.start_button.clicked.connect(self.start_mapping)
         self.background_button.clicked.connect(self.get_background)
         self.cancel_button.clicked.connect(self.cancel_mapping)
+        self.mode.currentIndexChanged.connect(self._on_mode_changed)
+        self._on_mode_changed()
         self._mmc.events.systemConfigurationLoaded.connect(self.refresh_devices)
         self.refresh_devices()
 
@@ -711,7 +807,11 @@ class PLMappingWidget(QWidget):
         """Refresh stage and excitation choices after hardware config changes."""
         stages = list(self._mmc.getLoadedDevicesOfType(DeviceType.XYStage))
         devices = list(self._mmc.getLoadedDevices())
-        for combo in (self.sample_group.stage, self.spectro_group.stage):
+        for combo in (
+            self.sample_group.stage,
+            self.spectro_group.stage,
+            self.piezo_group.stage,
+        ):
             previous = combo.currentText()
             combo.clear()
             combo.addItems(stages)
@@ -725,6 +825,22 @@ class PLMappingWidget(QWidget):
         if previous_excitation:
             self.excitation.setCurrentText(previous_excitation)
 
+    def current_mode(self) -> MapMode:
+        """Return the selected map mode ("spectro" or "piezo")."""
+        return "piezo" if self.mode.currentData() == "piezo" else "spectro"
+
+    def _on_mode_changed(self, *_: object) -> None:
+        piezo = self.current_mode() == "piezo"
+        self.spectro_group.setVisible(not piezo)
+        self.piezo_group.setVisible(piezo)
+        self.background_button.setToolTip(
+            "Take one background spectrum at the current Spectro position with "
+            "the excitation power set to 0 (background number 0)"
+            if piezo
+            else "Scan only the Spectro stage with the excitation power set to 0 "
+            "and save one numbered background spectrum per Spectro position"
+        )
+
     def _choose_path(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Save PL map", self.path.text(), "HDF5 files (*.h5)"
@@ -733,11 +849,16 @@ class PLMappingWidget(QWidget):
             self.path.setText(path)
 
     def _configuration(self) -> PLMapConfig:
-        if (
-            self.sample_group.stage.count() == 0
-            or self.spectro_group.stage.count() == 0
-        ):
-            raise ValueError("Load both XY stages before starting a map")
+        mode = self.current_mode()
+        inner_group = self.piezo_group if mode == "piezo" else self.spectro_group
+        if not self.sample_group.stage.currentText():
+            raise ValueError("Select a sample XY stage")
+        if not inner_group.stage.currentText():
+            raise ValueError(
+                "Select a piezo XY stage"
+                if mode == "piezo"
+                else "Load both XY stages before starting a map"
+            )
         if not self.excitation.currentText():
             raise ValueError("Select an excitation device")
         output = self.path.text().strip()
@@ -756,13 +877,16 @@ class PLMappingWidget(QWidget):
             sample_name=self.sample_name.text().strip(),
             integrated_scans=self.integrated_scans.value(),
             note=self.note.toPlainText().strip(),
+            mode=mode,
+            piezo_stage=self.piezo_group.stage.currentText(),
+            piezo_area=self.piezo_group.scan_area(),
         )
 
     def start_mapping(self) -> None:
         """Validate settings and begin a background acquisition."""
         try:
             config = self._configuration()
-            if config.sample_stage == config.spectro_stage:
+            if config.sample_stage == config.inner_scan()[1]:
                 raise ValueError("Choose two different XY stages")
         except (ValueError, FileExistsError) as exc:
             self.status.setText(str(exc))
@@ -821,7 +945,8 @@ class PLMappingWidget(QWidget):
         self.start_button.setEnabled(not acquiring)
         self.background_button.setEnabled(not acquiring)
         self.cancel_button.setEnabled(acquiring)
-        for group in (self.sample_group, self.spectro_group):
+        self.mode.setEnabled(not acquiring)
+        for group in (self.sample_group, self.spectro_group, self.piezo_group):
             group.setEnabled(not acquiring)
         self.excitation.setEnabled(not acquiring)
         self.sample_name.setEnabled(not acquiring)

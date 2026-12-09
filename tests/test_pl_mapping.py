@@ -594,3 +594,171 @@ def test_pl_mapping_widget_background_button(qtbot, mmcore) -> None:
     widget._on_finished("complete")
     assert widget.background_button.isEnabled()
     assert widget.status.text() == "Background complete"
+
+
+def _piezo_config(path: Path, **kwargs: object) -> PLMapConfig:
+    """2x2 coarse XY grid (1 µm) with a 2x2 piezo grid (0.2 µm) at each point."""
+    return _config(
+        path,
+        mode="piezo",
+        piezo_stage="Piezo",
+        piezo_area=ScanArea(0.2, 0.2, 0.2, "Center"),
+        **kwargs,
+    )
+
+
+def test_pl_map_worker_piezo_mode(tmp_path: Path) -> None:
+    path = tmp_path / "piezo-map.h5"
+    core = _FakeCore()
+    # Piezo mode does not need the objective magnification.
+    core.getCurrentConfig = lambda _group: ""  # type: ignore[method-assign]
+    worker = _PLMapWorker(core, _piezo_config(path))  # type: ignore[arg-type]
+    worker.run()
+
+    devices = [device for device, *_ in core.moves]
+    assert devices.count("Sample") == 5
+    assert devices.count("Piezo") == 17
+    assert "Spectro" not in devices
+    assert set(core.moves[-2:]) == {("Sample", 0.0, 0.0), ("Piezo", 0.0, 0.0)}
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        assert map_group.attrs["mode"] == "sample_piezo"
+        assert map_group["data/valid"][...].all()
+        # Piezo offsets are added 1:1 to the sample positions.
+        np.testing.assert_allclose(map_group["axes/x_um"], [-0.6, -0.4, 0.4, 0.6])
+        np.testing.assert_allclose(map_group["axes/y_um"], [-0.6, -0.4, 0.4, 0.6])
+        assert (map_group["data/background_number"][...] == 0).all()
+        records = [json.loads(r) for r in map_group["metadata/frame_records"]]
+        assert len(records) == 16
+        assert all(r["background_number"] == 0 for r in records)
+        assert "piezo_position_um" in records[0]
+        assert set(records[0]["index"]) == {
+            "sample_y",
+            "sample_x",
+            "piezo_y",
+            "piezo_x",
+        }
+        metadata = json.loads(map_group["metadata/summary_json"][()])
+        assert metadata["map_mode"] == "piezo"
+        assert metadata["piezo_stage"] == "Piezo"
+        assert metadata["inner_offset_scale"] == 1.0
+        assert metadata["objective_magnification"] is None
+        assert metadata["spectro_grid_shape"] == [1, 1]
+        sequence = json.loads(map_group["metadata/useq_sequence_json"][()])
+        details = sequence["metadata"]["pymmcore_gui"]
+        assert details["mode"] == "piezo"
+        assert details["piezo_shape_yx"] == [2, 2]
+
+
+def test_piezo_mode_rejects_overlapping_grids(tmp_path: Path) -> None:
+    path = tmp_path / "overlap.h5"
+    core = _FakeCore()
+    config = _config(
+        path,
+        mode="piezo",
+        piezo_stage="Piezo",
+        piezo_area=ScanArea(1, 1, 1, "Center"),
+    )
+    errors: list[str] = []
+    worker = _PLMapWorker(core, config)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert "duplicate sample-plane" in errors[0]
+    assert not core.moves
+    assert not path.exists()
+
+
+def test_piezo_mode_requires_distinct_piezo_stage(tmp_path: Path) -> None:
+    errors: list[str] = []
+    config = _config(
+        tmp_path / "same.h5",
+        mode="piezo",
+        piezo_stage="Sample",
+        piezo_area=ScanArea(0.2, 0.2, 0.2, "Center"),
+    )
+    worker = _PLMapWorker(_FakeCore(), config)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert errors == ["Sample and Piezo must be different XY stages"]
+
+    with pytest.raises(ValueError, match="piezo XY stage"):
+        _config(tmp_path / "x.h5", mode="piezo").inner_scan()
+
+
+def test_piezo_background_is_single_spectrum_and_linked(tmp_path: Path) -> None:
+    path = tmp_path / "piezo-background.h5"
+    # A spectro-mode background (2x2) must not be linked to a piezo map.
+    _PLBackgroundWorker(_FakeCore(), _config(path)).run()  # type: ignore[arg-type]
+    _PLMapWorker(_FakeCore(), _piezo_config(path)).run()  # type: ignore[arg-type]
+
+    core = _FakeCore()
+    _PLBackgroundWorker(core, _piezo_config(path)).run()  # type: ignore[arg-type]
+    assert not core.moves
+    assert core.property_calls == [
+        ("Excitation", "PowerSetpoint", "0"),
+        ("Excitation", "PowerSetpoint", "12.5"),
+    ]
+    _PLMapWorker(_FakeCore(), _piezo_config(path)).run()  # type: ignore[arg-type]
+    _PLMapWorker(_FakeCore(), _config(path)).run()  # type: ignore[arg-type]
+
+    with h5py.File(path, "r") as h5_file:
+        piezo_bg = h5_file["entry/backgrounds/background_0002"]
+        assert piezo_bg.attrs["status"] == "complete"
+        assert piezo_bg["data/spectra"].shape == (1, 3)
+        np.testing.assert_array_equal(piezo_bg["data/spectra"][0], [0, 1, 0])
+        np.testing.assert_array_equal(piezo_bg["data/spectro_position_um"][0], [0, 0])
+        metadata = json.loads(piezo_bg["metadata/summary_json"][()])
+        assert metadata["map_mode"] == "piezo"
+        maps = h5_file["entry/maps"]
+        assert maps["map_0001"].attrs["background"] == ""
+        assert (
+            maps["map_0002"].attrs["background"] == "/entry/backgrounds/background_0002"
+        )
+        # A spectro map links to the spectro background, not the piezo one.
+        assert (
+            maps["map_0003"].attrs["background"] == "/entry/backgrounds/background_0001"
+        )
+
+
+def test_pl_mapping_widget_piezo_mode(qtbot, mmcore, monkeypatch) -> None:
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    widget.show()
+    monkeypatch.setattr(
+        mmcore,
+        "getLoadedDevicesOfType",
+        lambda device_type: (
+            ["Sample", "Spectro", "Piezo"] if device_type == DeviceType.XYStage else []
+        ),
+    )
+    monkeypatch.setattr(mmcore, "getLoadedDevices", lambda: ["Excitation"])
+    widget.refresh_devices()
+
+    assert widget.current_mode() == "spectro"
+    assert widget.spectro_group.isVisible()
+    assert not widget.piezo_group.isVisible()
+
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
+    assert widget.current_mode() == "piezo"
+    assert not widget.spectro_group.isVisible()
+    assert widget.piezo_group.isVisible()
+    assert widget.piezo_group.step.value() == pytest.approx(0.1)
+
+    widget.piezo_group.stage.setCurrentText("Piezo")
+    widget.path.setText("piezo-map")
+    config = widget._configuration()
+    assert config.mode == "piezo"
+    assert config.piezo_stage == "Piezo"
+    assert config.piezo_area == ScanArea(1.0, 1.0, 0.1, "Center")
+    assert config.inner_scan()[1] == "Piezo"
+
+    widget.piezo_group.stage.clear()
+    with pytest.raises(ValueError, match="piezo XY stage"):
+        widget._configuration()
+
+    widget._set_acquiring(True)
+    assert not widget.mode.isEnabled()
+    assert not widget.piezo_group.isEnabled()
+    widget._set_acquiring(False)
+    assert widget.mode.isEnabled()
