@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FormatStrFormatter
 from pymmcore_gui._settings import Settings
+from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -27,6 +29,8 @@ from ._preview_base import ImagePreviewBase
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
+
+logger = logging.getLogger(__name__)
 
 COLOR = 'xkcd:light grey'
 Y_AXIS_DECIMAL_PLACES = 1
@@ -512,14 +516,10 @@ class SpectrumPlotPreview(ImagePreviewBase):
         if core is None:
             return
         try:
-            filename = "wvl_cal.csv"
-            script_dir = Path(__file__).parent
-            file_path = script_dir / filename
-            values = np.loadtxt(file_path, max_rows=3648)
-            values = np.atleast_1d(values)
-            self._wavelengths = values
-        except Exception as e:
-            return
+            self._wavelengths = load_wavelength_calibration()
+        except (OSError, ValueError) as exc:
+            # The live preview keeps working on a pixel axis.
+            logger.warning("Wavelength calibration unavailable: %s", exc)
 
     def _save_spectrum(self) -> None:
         """Save the currently displayed spectrum as CSV data or a PNG plot."""

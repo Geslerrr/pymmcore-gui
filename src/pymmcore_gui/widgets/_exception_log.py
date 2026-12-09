@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from superqt.utils import CodeSyntaxHighlight
 
 from pymmcore_gui import _app
-from pymmcore_gui._qt.QtCore import Qt
+from pymmcore_gui._qt.QtCore import QSignalBlocker, Qt
 from pymmcore_gui._qt.QtGui import QTextCursor
 from pymmcore_gui._qt.QtWidgets import (
     QAbstractItemView,
@@ -25,7 +25,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pymmcore_gui._settings import Settings
+from pymmcore_gui._settings import Settings, settings_events
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -103,15 +103,9 @@ class ExceptionLog(QWidget):
         self._clear_btn.clicked.connect(self._clear)
 
         self._send_errors = QCheckBox("Send error reports to pymmcore-plus developers.")
-        settings = Settings.instance()
-        if settings.send_error_reports is None:
-            self._send_errors.setTristate(True)
-            self._send_errors.setCheckState(Qt.CheckState.PartiallyChecked)
-        elif settings.send_error_reports is True:
-            self._send_errors.setCheckState(Qt.CheckState.Checked)
-        else:
-            self._send_errors.setCheckState(Qt.CheckState.Unchecked)
+        self._sync_send_errors()
         self._send_errors.checkStateChanged.connect(self._on_send_errors_changed)
+        settings_events().changed.connect(self._on_settings_changed)
 
         # LAYOUT
 
@@ -222,17 +216,34 @@ class ExceptionLog(QWidget):
 
     def _on_send_errors_changed(self, state: Qt.CheckState) -> None:
         """Handle changes to the error reporting checkbox."""
-        settings = Settings.instance()
+        send_errors: bool | None
         if state == Qt.CheckState.PartiallyChecked:
-            settings.send_error_reports = None
-        elif state == Qt.CheckState.Checked:
-            settings.send_error_reports = True
+            send_errors = None
         else:
-            settings.send_error_reports = False
-        settings.flush()
-        self._send_errors.setText(
-            "Send error reports to pymmcore-plus developers. (restart required)"
-        )
+            send_errors = state == Qt.CheckState.Checked
+        settings = Settings.instance()
+        if settings.update(send_error_reports=send_errors):
+            settings.flush()
+
+    def _sync_send_errors(self) -> None:
+        """Show the current error reporting setting in the checkbox."""
+        send_errors = Settings.instance().send_error_reports
+        with QSignalBlocker(self._send_errors):
+            if send_errors is None:
+                self._send_errors.setTristate(True)
+                self._send_errors.setCheckState(Qt.CheckState.PartiallyChecked)
+            elif send_errors:
+                self._send_errors.setCheckState(Qt.CheckState.Checked)
+            else:
+                self._send_errors.setCheckState(Qt.CheckState.Unchecked)
+
+    def _on_settings_changed(self, changed: frozenset[str]) -> None:
+        """Follow changes to the error reporting setting, wherever they were made."""
+        if "send_error_reports" in changed:
+            self._sync_send_errors()
+            self._send_errors.setText(
+                "Send error reports to pymmcore-plus developers. (restart required)"
+            )
 
     def show_exception(self, exc: BaseException) -> None:
         """Show the exception in the log."""

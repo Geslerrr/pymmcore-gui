@@ -23,6 +23,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from pymmcore_gui._qt.QtCore import QObject, Signal
 from pymmcore_gui.actions.widget_actions import WidgetAction
 
 APP_NAME = "pymmcore-gui"
@@ -31,6 +32,22 @@ USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_FILE_NAME = USER_DATA_DIR / "pmm_settings.json"
 TESTING = "PYTEST_VERSION" in os.environ
 _GLOBAL_SETTINGS: "None | SettingsV1" = None
+_SETTINGS_EVENTS: "None | SettingsEvents" = None
+
+
+class SettingsEvents(QObject):
+    """Signals emitted when the global settings change."""
+
+    changed = Signal(object)
+    """Emitted by `SettingsV1.update` with a frozenset of the changed field names."""
+
+
+def settings_events() -> SettingsEvents:
+    """Return the application-wide settings notifier."""
+    global _SETTINGS_EVENTS
+    if _SETTINGS_EVENTS is None:
+        _SETTINGS_EVENTS = SettingsEvents()
+    return _SETTINGS_EVENTS
 
 
 class BaseMMSettings(BaseSettings):
@@ -252,6 +269,30 @@ class SettingsV1(BaseMMSettings):
             MMGuiUserPrefsSource(settings_cls),
             file_secret_settings,
         )
+
+    def update(self, **changes: Any) -> frozenset[str]:
+        """Validate and apply `changes`, then notify listeners.
+
+        All values are validated before any of them is applied, so a
+        `pydantic.ValidationError` leaves the settings untouched.  The names of
+        the fields whose value actually changed are returned, and emitted with
+        `settings_events().changed` (if there are any).
+
+        This does not write to disk: call `flush()` afterwards.
+        """
+        candidate = self.model_copy()
+        validator = type(self).__pydantic_validator__
+        for name, value in changes.items():
+            validator.validate_assignment(candidate, name, value)
+
+        changed = frozenset(
+            name for name in changes if getattr(candidate, name) != getattr(self, name)
+        )
+        for name in changed:
+            setattr(self, name, getattr(candidate, name))
+        if changed:
+            settings_events().changed.emit(changed)
+        return changed
 
     def flush(self, timeout: float | None = None) -> None:
         """Write the settings to disk.

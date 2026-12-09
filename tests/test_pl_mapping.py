@@ -5,16 +5,20 @@ from typing import TYPE_CHECKING
 
 import h5py
 import numpy as np
+import pytest
 from pymmcore_plus import DeviceType
 from useq import MDAEvent, MDASequence
 
-from pymmcore_gui._hdf5_writer import HDF5PLMapWriter
+from pymmcore_gui import _wavelength_calibration
+from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
+from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
 from pymmcore_gui.widgets._pl_mapping import (
     PLMapConfig,
     PLMappingWidget,
     ScanArea,
     _combined_sample_axes,
     _objective_magnification,
+    _PLBackgroundWorker,
     _PLMapWorker,
     _scan_order,
     build_mda_sequence,
@@ -24,6 +28,28 @@ from pymmcore_gui.widgets._pl_mapping import (
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+
+@pytest.fixture(autouse=True)
+def calibration_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the wavelength calibration at a 3-pixel file matching `_FakeCore`."""
+    path = tmp_path / "wvl_cal.csv"
+    path.write_text("500\n501\n502\n[EndOfFile]\n")
+    monkeypatch.setattr(_wavelength_calibration, "WAVELENGTH_CALIBRATION_FILE", path)
+    return path
+
+
+def _config(path: Path, **kwargs: object) -> PLMapConfig:
+    return PLMapConfig(
+        "Sample",
+        "Spectro",
+        ScanArea(1, 1, 1, "Center"),
+        ScanArea(1, 1, 1, "Center"),
+        10,
+        "Excitation",
+        path,
+        **kwargs,  # type: ignore[arg-type]
+    )
 
 
 def test_scan_axes_center_and_corner_include_endpoint() -> None:
@@ -129,9 +155,7 @@ def test_pl_map_writer_stores_flat_axes_and_appends_maps(tmp_path: Path) -> None
     with h5py.File(path, "r") as h5_file:
         assert "map_0001" in h5_file["entry/maps"]
         assert "map_0002" in h5_file["entry/maps"]
-        summary = json.loads(
-            h5_file["entry/maps/map_0002/metadata/summary_json"][()]
-        )
+        summary = json.loads(h5_file["entry/maps/map_0002/metadata/summary_json"][()])
         assert summary["sample_name"] == "P2137"
 
 
@@ -139,6 +163,8 @@ class _FakeCore:
     def __init__(self) -> None:
         self.moves: list[tuple[str, float, float]] = []
         self.exposures: list[float] = []
+        self.properties = {"PowerSetpoint": "12.5", "Mode": "CW"}
+        self.property_calls: list[tuple[str, str, str]] = []
         self.after_image: Callable[[], None] | None = None
 
     def getXYPosition(self, _device: str) -> tuple[float, float]:
@@ -151,18 +177,14 @@ class _FakeCore:
         return "Spectrometer"
 
     def getDevicePropertyNames(self, _device: str) -> list[str]:
-        return (
-            ["Wavelengths"]
-            if _device == "Spectrometer"
-            else ["PowerSetpoint", "Mode"]
-        )
+        return list(self.properties)
 
     def getProperty(self, _device: str, _name: str) -> str:
-        return {
-            "Wavelengths": "500,501,502",
-            "PowerSetpoint": "12.5",
-            "Mode": "CW",
-        }[_name]
+        return self.properties[_name]
+
+    def setProperty(self, device: str, name: str, value: object) -> None:
+        self.property_calls.append((device, name, str(value)))
+        self.properties[name] = str(value)
 
     def getCurrentConfig(self, group: str) -> str:
         if group == "Objectives":
@@ -184,6 +206,9 @@ class _FakeCore:
     def getImage(self) -> np.ndarray:
         if self.after_image is not None:
             self.after_image()
+        # Dark (power 0) frames differ from illuminated ones.
+        if float(self.properties["PowerSetpoint"]) == 0:
+            return np.array([[0, 1, 0]], dtype=np.uint16)
         return np.array([[1, 2, 3]], dtype=np.uint16)
 
     def getImageWidth(self) -> int:
@@ -212,8 +237,10 @@ def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> No
     worker.run()
 
     assert core.exposures == [10]
-    assert sum(device == "Sample" for device, *_ in core.moves) == 4
-    assert sum(device == "Spectro" for device, *_ in core.moves) == 16
+    # One extra move per stage returns it to its starting position.
+    assert sum(device == "Sample" for device, *_ in core.moves) == 5
+    assert sum(device == "Spectro" for device, *_ in core.moves) == 17
+    assert set(core.moves[-2:]) == {("Sample", 0.0, 0.0), ("Spectro", 0.0, 0.0)}
     with h5py.File(path, "r") as h5_file:
         map_group = h5_file["entry/maps/map_0001"]
         assert map_group["data/valid"][...].all()
@@ -221,14 +248,25 @@ def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> No
         assert len(map_group["metadata/frame_records"]) == 16
         metadata = json.loads(map_group["metadata/summary_json"][()])
         assert metadata["objective_magnification"] == 100
+        assert metadata["spectro_grid_shape"] == [2, 2]
+        assert map_group.attrs["background"] == ""
+        numbers = map_group["data/background_number"][...]
+        assert sorted(np.unique(numbers)) == [0, 1, 2, 3]
+        for raw in map_group["metadata/frame_records"]:
+            record = json.loads(raw)
+            index = record["index"]
+            expected = index["spectro_y"] * 2 + index["spectro_x"]
+            assert record["background_number"] == expected
+            x_um, y_um = record["sample_plane_position_um"]
+            xi = int(np.argmin(np.abs(map_group["axes/x_um"][...] - x_um)))
+            yi = int(np.argmin(np.abs(map_group["axes/y_um"][...] - y_um)))
+            assert numbers[yi, xi] == expected
         assert metadata["excitation_power"] == "12.5"
         assert metadata["excitation_device_properties"] == {
             "PowerSetpoint": "12.5",
             "Mode": "CW",
         }
-        np.testing.assert_array_equal(
-            map_group["axes/wavelength_nm"], [500, 501, 502]
-        )
+        np.testing.assert_array_equal(map_group["axes/wavelength_nm"], [500, 501, 502])
         np.testing.assert_allclose(
             map_group["axes/x_um"], [-0.505, -0.495, 0.495, 0.505]
         )
@@ -360,3 +398,199 @@ def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None
     config = widget._configuration()
     assert config.integrated_scans == 5
     assert config.note == "test note"
+
+
+def test_wavelength_calibration_loader(tmp_path: Path, calibration_file: Path) -> None:
+    np.testing.assert_array_equal(load_wavelength_calibration(), [500, 501, 502])
+    np.testing.assert_array_equal(load_wavelength_calibration(2), [500, 501])
+    with pytest.raises(ValueError, match="has 3 values"):
+        load_wavelength_calibration(4)
+    with pytest.raises(FileNotFoundError, match=r"missing.csv"):
+        load_wavelength_calibration(path=tmp_path / "missing.csv")
+    bad = tmp_path / "bad.csv"
+    bad.write_text("500\nnot-a-number\n")
+    with pytest.raises(ValueError, match="Could not read"):
+        load_wavelength_calibration(path=bad)
+    bad.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        load_wavelength_calibration(path=bad)
+
+
+def test_packaged_wavelength_calibration_is_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.undo()
+    values = load_wavelength_calibration()
+    assert values.size == 3648
+    assert np.all(np.diff(values) > 0)
+
+
+@pytest.mark.parametrize("worker_cls", [_PLMapWorker, _PLBackgroundWorker])
+@pytest.mark.parametrize("problem", ["missing", "too short"])
+def test_workers_fail_without_usable_calibration(
+    tmp_path: Path, calibration_file: Path, worker_cls: type, problem: str
+) -> None:
+    if problem == "missing":
+        calibration_file.unlink()
+    else:
+        calibration_file.write_text("500\n501\n")
+    path = tmp_path / "no-calibration.h5"
+    core = _FakeCore()
+    worker = worker_cls(core, _config(path))
+    errors: list[str] = []
+    statuses: list[str] = []
+    worker.failed.connect(errors.append)
+    worker.statusChanged.connect(statuses.append)
+    worker.run()
+
+    assert statuses == ["error"]
+    assert "alibration" in errors[0]
+    assert not core.moves
+    assert not core.property_calls
+    assert not path.exists()
+
+
+def test_pl_background_writer_numbers_spectro_positions(tmp_path: Path) -> None:
+    path = tmp_path / "background.h5"
+    writer = HDF5PLBackgroundWriter(path, spectro_shape=(2, 3), metadata={"a": 1})
+    writer.start(np.zeros((1, 3)), np.array([500.0, 501.0, 502.0]))
+    assert (
+        writer.write(
+            np.array([[7.0, 8.0, 9.0]]), spectro_index=(1, 2), spectro_position=(4, 5)
+        )
+        == 5
+    )
+    with pytest.raises(ValueError, match="outside grid"):
+        writer.write(np.zeros(3), spectro_index=(2, 0), spectro_position=(0, 0))
+    writer.close()
+    writer = HDF5PLBackgroundWriter(path, spectro_shape=(1, 1), metadata={})
+    writer.start(np.zeros((1, 3)), None)
+    writer.close("canceled")
+
+    with h5py.File(path, "r") as h5_file:
+        group = h5_file["entry/backgrounds/background_0001"]
+        assert group.attrs["status"] == "complete"
+        assert list(group.attrs["spectro_shape_yx"]) == [2, 3]
+        assert group["data/spectra"].shape == (6, 3)
+        np.testing.assert_array_equal(group["data/spectra"][5], [7, 8, 9])
+        np.testing.assert_array_equal(group["data/number"], np.arange(6))
+        np.testing.assert_array_equal(group["data/spectro_index"][5], [1, 2])
+        np.testing.assert_array_equal(group["data/spectro_position_um"][5], [4, 5])
+        assert group["data/valid"][...].tolist() == [False] * 5 + [True]
+        np.testing.assert_array_equal(group["axes/wavelength_nm"], [500, 501, 502])
+        assert json.loads(group["metadata/summary_json"][()]) == {"a": 1}
+        second = h5_file["entry/backgrounds/background_0002"]
+        assert second.attrs["status"] == "canceled"
+
+
+def test_pl_background_worker_scans_spectro_stage_only(tmp_path: Path) -> None:
+    path = tmp_path / "background-map.h5"
+    config = _config(path, integrated_scans=2)
+    core = _FakeCore()
+    # The objective is not needed for a background scan.
+    core.getCurrentConfig = lambda _group: ""  # type: ignore[method-assign]
+    progress: list[tuple[int, int]] = []
+    worker = _PLBackgroundWorker(core, config)  # type: ignore[arg-type]
+    worker.progressChanged.connect(lambda done, total: progress.append((done, total)))
+    worker.run()
+
+    assert progress[-1] == (4, 4)
+    assert all(device == "Spectro" for device, *_ in core.moves)
+    assert len(core.moves) == 5
+    assert core.moves[-1] == ("Spectro", 0.0, 0.0)
+    assert core.property_calls == [
+        ("Excitation", "PowerSetpoint", "0"),
+        ("Excitation", "PowerSetpoint", "12.5"),
+    ]
+    with h5py.File(path, "r") as h5_file:
+        group = h5_file["entry/backgrounds/background_0001"]
+        assert group.attrs["status"] == "complete"
+        assert group["data/valid"][...].all()
+        np.testing.assert_array_equal(group["data/spectra"][...], [[0, 2, 0]] * 4)
+        np.testing.assert_array_equal(
+            group["data/spectro_index"], [[0, 0], [0, 1], [1, 0], [1, 1]]
+        )
+        np.testing.assert_allclose(
+            group["data/spectro_position_um"],
+            [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]],
+        )
+        metadata = json.loads(group["metadata/summary_json"][()])
+        assert metadata["excitation_power_before"] == "12.5"
+        assert metadata["spectro_grid_shape"] == [2, 2]
+        assert metadata["integrated_scans"] == 2
+
+    # A map taken afterwards refers to this background.
+    _PLMapWorker(_FakeCore(), _config(path)).run()  # type: ignore[arg-type]
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        assert map_group.attrs["background"] == "/entry/backgrounds/background_0001"
+
+    # A background with a different spectro grid is not linked.
+    other = tmp_path / "other.h5"
+    wide = PLMapConfig(
+        "Sample",
+        "Spectro",
+        ScanArea(1, 1, 1, "Center"),
+        ScanArea(2, 1, 1, "Center"),
+        10,
+        "Excitation",
+        other,
+    )
+    _PLBackgroundWorker(_FakeCore(), wide).run()  # type: ignore[arg-type]
+    _PLMapWorker(_FakeCore(), _config(other)).run()  # type: ignore[arg-type]
+    with h5py.File(other, "r") as h5_file:
+        assert h5_file["entry/backgrounds/background_0001/data/spectra"].shape == (6, 3)
+        assert h5_file["entry/maps/map_0001"].attrs["background"] == ""
+
+
+def test_pl_background_worker_restores_power_on_cancel_and_error(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "background-interrupted.h5"
+    core = _FakeCore()
+    worker = _PLBackgroundWorker(core, _config(path))  # type: ignore[arg-type]
+    core.after_image = worker.cancel
+    worker.run()
+    assert core.properties["PowerSetpoint"] == "12.5"
+    assert core.moves[-1] == ("Spectro", 0.0, 0.0)
+
+    core = _FakeCore()
+    moves = 0
+
+    def fail_second_move(_device: str, _x: float, _y: float) -> None:
+        nonlocal moves
+        moves += 1
+        if moves == 2:
+            raise RuntimeError("spectro stage failed")
+
+    core.setXYPosition = fail_second_move  # type: ignore[method-assign]
+    _PLBackgroundWorker(core, _config(path)).run()  # type: ignore[arg-type]
+    assert core.properties["PowerSetpoint"] == "12.5"
+    assert moves == 3  # includes the return to the starting position
+
+    with h5py.File(path, "r") as h5_file:
+        backgrounds = h5_file["entry/backgrounds"]
+        assert backgrounds["background_0001"].attrs["status"] == "canceled"
+        assert backgrounds["background_0001/data/valid"][...].sum() == 1
+        assert backgrounds["background_0002"].attrs["status"] == "error"
+        assert backgrounds["background_0002"].attrs["error"] == "spectro stage failed"
+
+
+def test_pl_mapping_widget_background_button(qtbot, mmcore) -> None:
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    assert widget.background_button.text() == "Get background"
+
+    widget.path.clear()
+    widget.get_background()
+    assert widget._worker is None
+    assert widget.status.text() != "Ready"
+
+    widget._set_acquiring(True)
+    assert not widget.background_button.isEnabled()
+    assert widget.cancel_button.isEnabled()
+    widget._task = "Background"
+    widget._on_finished("complete")
+    assert widget.background_button.isEnabled()
+    assert widget.status.text() == "Background complete"

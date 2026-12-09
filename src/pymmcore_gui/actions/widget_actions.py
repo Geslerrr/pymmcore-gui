@@ -47,6 +47,7 @@ class WidgetAction(ActionKey):
     PL_MAPPING = "pymmcore_gui.pl_mapping_widget"
     STAGE_POSITIONS = "pymmcore_gui.stage_positions_widget"
     CONFIG_WIZARD = "pymmcore_gui.hardware_config_wizard"
+    SETTINGS = "pymmcore_gui.settings_widget"
 
 
 # ######################## Functions that create widgets #########################
@@ -237,6 +238,13 @@ def create_pl_mapping_widget(parent: QWidget) -> PLMappingWidget:
     return PLMappingWidget(parent=parent, mmcore=_get_core(parent))
 
 
+def create_settings_widget(parent: QWidget) -> QWidget:
+    """Create the application Settings dialog."""
+    from pymmcore_gui.widgets._settings_dialog import SettingsDialog
+
+    return SettingsDialog(parent=parent)
+
+
 # ######################## WidgetAction Enum #########################
 
 
@@ -375,4 +383,16 @@ show_stage_positions = WidgetActionInfo(
     icon="mdi:map-marker",
     create_widget=create_stage_positions_widget,
     dock_area=DockWidgetArea.LeftDockWidgetArea,
+)
+
+show_settings = WidgetActionInfo(
+    key=WidgetAction.SETTINGS,
+    text="Settings...",
+    shortcut="Ctrl+,",
+    icon="mdi:cog-outline",
+    create_widget=create_settings_widget,
+    dock_area=None,
+    checkable=False,
+    menu_role=QAction.MenuRole.PreferencesRole,
+    scroll_mode=CDockWidget.eInsertMode.ForceNoScrollArea,
 )

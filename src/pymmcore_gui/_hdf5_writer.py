@@ -234,6 +234,7 @@ class HDF5PLMapWriter:
         metadata: dict[str, Any],
         magnification: float,
         spectro_start_um: tuple[float, float],
+        spectro_shape: tuple[int, int] | None = None,
     ) -> None:
         self.path = Path(path)
         self.x_um = np.asarray(x_um, dtype=np.float64)
@@ -242,10 +243,12 @@ class HDF5PLMapWriter:
         self.metadata = metadata
         self.magnification = float(magnification)
         self.spectro_start_um = spectro_start_um
+        self.spectro_shape = spectro_shape
         self._file: h5py.File | None = None
         self._map: h5py.Group | None = None
         self._data: h5py.Dataset | None = None
         self._valid: h5py.Dataset | None = None
+        self._background_number: h5py.Dataset | None = None
         self._records: h5py.Dataset | None = None
         self._wavelengths: np.ndarray | None = None
 
@@ -268,6 +271,9 @@ class HDF5PLMapWriter:
         map_group = maps.create_group(f"map_{map_number:04d}")
         self._map = map_group
         map_group.attrs["status"] = "acquiring"
+        map_group.attrs["background"] = _latest_matching_background(
+            entry, self.spectro_shape, spectrum.size
+        )
         metadata_group = map_group.create_group("metadata")
         metadata_group.create_dataset(
             "summary_json",
@@ -306,15 +312,20 @@ class HDF5PLMapWriter:
             chunks=(1, 1),
             fillvalue=False,
         )
+        # Row of `entry/backgrounds/background_NNNN/data/spectra` to subtract
+        # from each map point (-1 where no spectrum was written).
+        self._background_number = data_group.create_dataset(
+            "background_number",
+            shape=shape[:-1],
+            dtype=np.int32,
+            chunks=(1, 1),
+            fillvalue=-1,
+        )
         axes = map_group.create_group("axes")
         for name, coords in (("x_um", self.x_um), ("y_um", self.y_um)):
             dataset = axes.create_dataset(name, data=coords)
             dataset.attrs["units"] = "um"
-        calibrated = wavelengths is not None and wavelengths.size == spectrum.size
-        axis_name = "wavelength_nm" if calibrated else "pixel"
-        axis_values = wavelengths if calibrated else np.arange(spectrum.size)
-        wavelength_axis = axes.create_dataset(axis_name, data=axis_values)
-        wavelength_axis.attrs["units"] = "nm" if calibrated else "pixel"
+        _create_spectral_axis(axes, wavelengths, spectrum.size)
 
     def write(
         self,
@@ -347,8 +358,16 @@ class HDF5PLMapWriter:
         index = (yi, xi)
         self._data[index] = vector
         self._valid[index] = True
+        number = (
+            background_number(spectro_index, self.spectro_shape)
+            if self.spectro_shape is not None
+            else -1
+        )
+        if self._background_number is not None:
+            self._background_number[index] = number
         record = {
             "index": dict(event.index),
+            "background_number": number,
             "event": event,
             "sample_position_um": sample_position,
             "spectro_position_um": spectro_position,
@@ -371,7 +390,169 @@ class HDF5PLMapWriter:
         self._map = None
         self._data = None
         self._valid = None
+        self._background_number = None
         self._records = None
+
+
+class HDF5PLBackgroundWriter:
+    """Append one set of per-spectro-position background spectra to an HDF5 file.
+
+    Row `n` of `data/spectra` is the background for spectro grid index
+    `(y, x)` with `n == background_number((y, x), spectro_shape)`.  PL maps in
+    the same file store that number for every map point.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        spectro_shape: tuple[int, int],
+        metadata: dict[str, Any],
+    ) -> None:
+        self.path = Path(path)
+        self.spectro_shape = (int(spectro_shape[0]), int(spectro_shape[1]))
+        self.metadata = metadata
+        self._file: h5py.File | None = None
+        self._group: h5py.Group | None = None
+        self._data: h5py.Dataset | None = None
+        self._valid: h5py.Dataset | None = None
+        self._positions: h5py.Dataset | None = None
+
+    def start(self, first_spectrum: np.ndarray, wavelengths: np.ndarray | None) -> None:
+        """Create background datasets using the first spectrum's shape and dtype."""
+        spectrum = _spectrum_vector(first_spectrum)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        h5_file = h5py.File(self.path, "a")
+        self._file = h5_file
+        entry = h5_file.require_group("entry")
+        if "schema" not in entry.attrs:
+            entry.attrs["schema"] = "pymmcore-gui-mda-hdf5"
+        if "schema_version" not in entry.attrs:
+            entry.attrs["schema_version"] = "2.0"
+        backgrounds = entry.require_group("backgrounds")
+        number = 1
+        while f"background_{number:04d}" in backgrounds:
+            number += 1
+        group = backgrounds.create_group(f"background_{number:04d}")
+        self._group = group
+        group.attrs["status"] = "acquiring"
+        group.attrs["spectro_shape_yx"] = self.spectro_shape
+        group.create_group("metadata").create_dataset(
+            "summary_json",
+            data=json.dumps(self.metadata, default=_json_default),
+            dtype=h5py.string_dtype("utf-8"),
+        )
+        rows, columns = self.spectro_shape
+        count = rows * columns
+        data_group = group.create_group("data")
+        data = data_group.create_dataset(
+            "spectra",
+            shape=(count, spectrum.size),
+            dtype=spectrum.dtype,
+            chunks=(1, spectrum.size),
+            fillvalue=0,
+        )
+        self._data = data
+        data.attrs["axes"] = json.dumps(["background_number", "wavelength"])
+        self._valid = data_group.create_dataset(
+            "valid", shape=(count,), dtype=np.bool_, fillvalue=False
+        )
+        data_group.create_dataset("number", data=np.arange(count, dtype=np.int32))
+        spectro_index = data_group.create_dataset(
+            "spectro_index",
+            data=np.array(
+                [(y, x) for y in range(rows) for x in range(columns)], dtype=np.int32
+            ).reshape(count, 2),
+        )
+        spectro_index.attrs["axes"] = json.dumps(["y", "x"])
+        self._positions = data_group.create_dataset(
+            "spectro_position_um",
+            shape=(count, 2),
+            dtype=np.float64,
+            fillvalue=np.nan,
+        )
+        self._positions.attrs["axes"] = json.dumps(["x", "y"])
+        self._positions.attrs["units"] = "um"
+        _create_spectral_axis(group.create_group("axes"), wavelengths, spectrum.size)
+
+    def write(
+        self,
+        spectrum: np.ndarray,
+        *,
+        spectro_index: tuple[int, int],
+        spectro_position: tuple[float, float],
+    ) -> int:
+        """Write one background spectrum and return its background number."""
+        if self._data is None or self._valid is None or self._positions is None:
+            raise RuntimeError("PL background writer has not been started")
+        number = background_number(spectro_index, self.spectro_shape)
+        self._data[number] = _spectrum_vector(spectrum)
+        self._positions[number] = spectro_position
+        self._valid[number] = True
+        return number
+
+    def close(self, status: str = "complete", error: str | None = None) -> None:
+        """Flush and close the file with the final acquisition status."""
+        if self._file is None:
+            return
+        if self._group is not None:
+            self._group.attrs["status"] = status
+            if error:
+                self._group.attrs["error"] = error
+        self._file.flush()
+        self._file.close()
+        self._file = None
+        self._group = None
+        self._data = None
+        self._valid = None
+        self._positions = None
+
+
+def background_number(
+    spectro_index: tuple[int, int], spectro_shape: tuple[int, int]
+) -> int:
+    """Return the row-major background number of a spectro grid index (y, x)."""
+    y_index, x_index = int(spectro_index[0]), int(spectro_index[1])
+    rows, columns = int(spectro_shape[0]), int(spectro_shape[1])
+    if not (0 <= y_index < rows and 0 <= x_index < columns):
+        raise ValueError(
+            f"Spectro index {(y_index, x_index)} is outside grid {(rows, columns)}"
+        )
+    return y_index * columns + x_index
+
+
+def _latest_matching_background(
+    entry: h5py.Group, spectro_shape: tuple[int, int] | None, n_pixels: int
+) -> str:
+    """Return the path of the newest complete background fitting this map, or ''."""
+    backgrounds = entry.get("backgrounds")
+    if backgrounds is None or spectro_shape is None:
+        return ""
+    expected = (int(spectro_shape[0]) * int(spectro_shape[1]), int(n_pixels))
+    for name in sorted(backgrounds, reverse=True):
+        group = backgrounds[name]
+        spectra = group.get("data/spectra")
+        shape_attr = group.attrs.get("spectro_shape_yx")
+        if (
+            group.attrs.get("status") == "complete"
+            and spectra is not None
+            and spectra.shape == expected
+            and shape_attr is not None
+            and tuple(int(v) for v in shape_attr) == tuple(spectro_shape)
+        ):
+            return str(group.name)
+    return ""
+
+
+def _create_spectral_axis(
+    axes: h5py.Group, wavelengths: np.ndarray | None, n_pixels: int
+) -> None:
+    """Store the calibrated wavelength axis, or a pixel axis when uncalibrated."""
+    calibrated = wavelengths is not None and wavelengths.size == n_pixels
+    axis_name = "wavelength_nm" if calibrated else "pixel"
+    axis_values = wavelengths if calibrated else np.arange(n_pixels)
+    dataset = axes.create_dataset(axis_name, data=axis_values)
+    dataset.attrs["units"] = "nm" if calibrated else "pixel"
 
 
 def _spectrum_vector(image: np.ndarray) -> np.ndarray:

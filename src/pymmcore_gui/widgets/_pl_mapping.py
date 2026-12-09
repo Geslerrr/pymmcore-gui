@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
@@ -11,7 +12,8 @@ import numpy as np
 from pymmcore_plus import CMMCorePlus, DeviceType
 from useq import GridWidthHeight, MDAEvent, MDASequence
 
-from pymmcore_gui._hdf5_writer import HDF5PLMapWriter
+from pymmcore_gui import _wavelength_calibration
+from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
 from pymmcore_gui._qt.QtCore import QThread, Signal
 from pymmcore_gui._qt.QtWidgets import (
     QComboBox,
@@ -35,6 +37,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
+
+logger = logging.getLogger(__name__)
 
 Anchor = Literal["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
 
@@ -158,27 +162,29 @@ def build_mda_sequence(
     )
 
 
-def _wavelength_axis(mmc: CMMCorePlus) -> np.ndarray | None:
-    """Read optional spectrometer wavelength calibration from camera properties."""
-    #to be changed=read wwv calib from file
-    camera = str(mmc.getCameraDevice())
+def _wavelength_axis(n_pixels: int) -> np.ndarray:
+    """Read the wavelength calibration file; raise if it is missing or unusable."""
+    return _wavelength_calibration.load_wavelength_calibration(n_pixels)
+
+
+def _acquire_spectrum(mmc: CMMCorePlus, integrated_scans: int) -> np.ndarray:
+    """Snap and sum `integrated_scans` spectra at the current positions."""
+    spectrum_sum: np.ndarray | None = None
+    for _ in range(max(1, integrated_scans)):
+        mmc.snapImage()
+        frame = np.asarray(mmc.getImage(), dtype=np.float64)
+        spectrum_sum = frame.copy() if spectrum_sum is None else spectrum_sum + frame
+    assert spectrum_sum is not None
+    return spectrum_sum
+
+
+def _return_stage(mmc: CMMCorePlus, stage: str, position: tuple[float, float]) -> None:
+    """Move a stage back to its starting position without raising."""
     try:
-        names = mmc.getDevicePropertyNames(camera)
-        name = next(
-            (
-                str(key)
-                for key in names
-                if str(key).casefold() in {"wavelengths", "wavelenghts"}
-            ),
-            None,
-        )
-        if name is None:
-            return None
-        raw = str(mmc.getProperty(camera, name))
+        mmc.setXYPosition(stage, position[0], position[1])
+        mmc.waitForDevice(stage)
     except Exception:
-        return None
-    values = np.fromstring(raw.replace(";", ","), sep=",")
-    return values if values.size and np.all(np.isfinite(values)) else None
+        logger.exception("Could not return stage %r to %s", stage, position)
 
 
 _MAGNIFICATION_RE = re.compile(
@@ -210,8 +216,7 @@ def _objective_label(mmc: CMMCorePlus) -> str:
             errors.append(f"{group}: {exc}")
     detail = f" ({'; '.join(errors)})" if errors else ""
     raise ValueError(
-        "Could not determine the active objective from Objectives/Objective"
-        f"{detail}"
+        f"Could not determine the active objective from Objectives/Objective{detail}"
     )
 
 
@@ -335,6 +340,8 @@ class _PLMapWorker(QThread):
         writer: HDF5PLMapWriter | None = None
         current_status = "complete"
         error: str | None = None
+        # Stages to move back to their starting position once the run ends.
+        start_positions: dict[str, tuple[float, float]] = {}
         try:
             cfg = self._config
             if cfg.sample_stage == cfg.spectro_stage:
@@ -366,11 +373,12 @@ class _PLMapWorker(QThread):
                 integrated_scans,
             )
             total = len(sample_x) * len(sample_y) * len(spectro_x) * len(spectro_y)
+            spectro_shape = (len(spectro_y), len(spectro_x))
             self._mmc.setExposure(cfg.exposure_ms)
             camera = str(self._mmc.getCameraDevice())
-            wavelengths = _wavelength_axis(self._mmc)
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
+            wavelengths = _wavelength_axis(pixel_width)
             metadata = {
                 "sample_name": cfg.sample_name,
                 "note": cfg.note,
@@ -387,6 +395,10 @@ class _PLMapWorker(QThread):
                 "spectro_stage": cfg.spectro_stage,
                 "sample_center_um": sample_center,
                 "spectro_center_um": spectro_center,
+                "spectro_grid_shape": spectro_shape,
+                "wavelength_calibration_file": str(
+                    _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
+                ),
             }
             writer = HDF5PLMapWriter(
                 cfg.output_path,
@@ -396,6 +408,7 @@ class _PLMapWorker(QThread):
                 metadata=metadata,
                 magnification=magnification,
                 spectro_start_um=spectro_center,
+                spectro_shape=spectro_shape,
             )
             writer.start(
                 np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
@@ -407,6 +420,7 @@ class _PLMapWorker(QThread):
                 if self._cancel.is_set():
                     current_status = "canceled"
                     break
+                start_positions[cfg.sample_stage] = sample_center
                 self._mmc.setXYPosition(cfg.sample_stage, sample_px, sample_py)
                 self._mmc.waitForDevice(cfg.sample_stage)
                 for py, px, spectro_px, spectro_py in _scan_order(
@@ -415,18 +429,10 @@ class _PLMapWorker(QThread):
                     if self._cancel.is_set():
                         current_status = "canceled"
                         break
+                    start_positions[cfg.spectro_stage] = spectro_center
                     self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
                     self._mmc.waitForDevice(cfg.spectro_stage)
-                    spectrum_sum: np.ndarray | None = None
-                    for _ in range(integrated_scans):
-                        self._mmc.snapImage()
-                        frame = np.asarray(self._mmc.getImage(), dtype=np.float64)
-                        spectrum_sum = (
-                            frame.copy()
-                            if spectrum_sum is None
-                            else spectrum_sum + frame
-                        )
-                    assert spectrum_sum is not None
+                    spectrum_sum = _acquire_spectrum(self._mmc, integrated_scans)
                     event = MDAEvent(
                         index={
                             "sample_y": sy,
@@ -459,6 +465,130 @@ class _PLMapWorker(QThread):
             error = str(exc)
             self.failed.emit(error)
         finally:
+            for stage, position in start_positions.items():
+                _return_stage(self._mmc, stage, position)
+            if writer is not None:
+                writer.close(current_status, error)
+            self.statusChanged.emit(current_status)
+
+
+class _PLBackgroundWorker(QThread):
+    """Acquire one background spectrum per Spectro stage position.
+
+    Only the Spectro stage moves.  The excitation power is set to zero for the
+    scan and restored afterwards.  Spectra are numbered row-major over the
+    Spectro grid, matching `data/background_number` of maps in the same file.
+    """
+
+    progressChanged = Signal(int, int)
+    statusChanged = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, mmc: CMMCorePlus, config: PLMapConfig) -> None:
+        super().__init__()
+        self._mmc = mmc
+        self._config = config
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        writer: HDF5PLBackgroundWriter | None = None
+        current_status = "complete"
+        error: str | None = None
+        cfg = self._config
+        spectro_center: tuple[float, float] | None = None
+        stage_moved = False
+        power_property = _EXCITATION_POWER_PROPERTY
+        power_to_restore: str | None = None
+        try:
+            excitation_properties, excitation_power = _excitation_properties(
+                self._mmc, cfg.excitation_device
+            )
+            power_property = next(
+                name
+                for name in excitation_properties
+                if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
+            )
+            integrated_scans = max(1, int(cfg.integrated_scans))
+            spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
+            spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
+            spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
+            spectro_shape = (len(spectro_y), len(spectro_x))
+            total = spectro_shape[0] * spectro_shape[1]
+            self._mmc.setExposure(cfg.exposure_ms)
+            camera = str(self._mmc.getCameraDevice())
+            pixel_width = int(self._mmc.getImageWidth())
+            pixel_height = int(self._mmc.getImageHeight())
+            wavelengths = _wavelength_axis(pixel_width)
+            metadata = {
+                "kind": "pl_background",
+                "sample_name": cfg.sample_name,
+                "note": cfg.note,
+                "camera_label": camera,
+                "excitation_device": cfg.excitation_device,
+                "excitation_power_before": excitation_power,
+                "excitation_power_during": "0",
+                "excitation_power_property": power_property,
+                "excitation_device_properties": excitation_properties,
+                "exposure_ms": cfg.exposure_ms,
+                "integrated_scans": integrated_scans,
+                "spectro_stage": cfg.spectro_stage,
+                "spectro_center_um": spectro_center,
+                "spectro_area": asdict(cfg.spectro_area),
+                "spectro_grid_shape": spectro_shape,
+                "wavelength_calibration_file": str(
+                    _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
+                ),
+            }
+            writer = HDF5PLBackgroundWriter(
+                cfg.output_path, spectro_shape=spectro_shape, metadata=metadata
+            )
+            writer.start(
+                np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
+            )
+            power_to_restore = excitation_power
+            self._mmc.setProperty(cfg.excitation_device, power_property, 0)
+            self._mmc.waitForDevice(cfg.excitation_device)
+            done = 0
+            for py, px, spectro_px, spectro_py in _scan_order(
+                spectro_x, spectro_y, cfg.spectro_area.anchor
+            ):
+                if self._cancel.is_set():
+                    current_status = "canceled"
+                    break
+                stage_moved = True
+                self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
+                self._mmc.waitForDevice(cfg.spectro_stage)
+                writer.write(
+                    _acquire_spectrum(self._mmc, integrated_scans),
+                    spectro_index=(py, px),
+                    spectro_position=(spectro_px, spectro_py),
+                )
+                done += 1
+                self.progressChanged.emit(done, total)
+        except Exception as exc:
+            current_status = "error"
+            error = str(exc)
+            self.failed.emit(error)
+        finally:
+            if stage_moved and spectro_center is not None:
+                _return_stage(self._mmc, cfg.spectro_stage, spectro_center)
+            if power_to_restore is not None:
+                try:
+                    self._mmc.setProperty(
+                        cfg.excitation_device, power_property, power_to_restore
+                    )
+                except Exception as exc:
+                    logger.exception("Could not restore excitation power")
+                    message = (
+                        f"Could not restore {cfg.excitation_device} "
+                        f"{power_property} to {power_to_restore}: {exc}"
+                    )
+                    error = f"{error}; {message}" if error else message
+                    current_status = "error"
+                    self.failed.emit(error)
             if writer is not None:
                 writer.close(current_status, error)
             self.statusChanged.emit(current_status)
@@ -511,7 +641,8 @@ class PLMappingWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self._mmc = mmcore or CMMCorePlus.instance()
-        self._worker: _PLMapWorker | None = None
+        self._worker: _PLMapWorker | _PLBackgroundWorker | None = None
+        self._task = "Mapping"
         self.sample_group = _StageScanGroup("Sample scan", self)
         self.spectro_group = _StageScanGroup("Spectro scan", self)
         self.excitation = QComboBox(self)
@@ -537,6 +668,11 @@ class PLMappingWidget(QWidget):
         self.path = QLineEdit(self)
         self.browse_button = QPushButton("Browse…", self)
         self.start_button = QPushButton("Start mapping", self)
+        self.background_button = QPushButton("Get background", self)
+        self.background_button.setToolTip(
+            "Scan only the Spectro stage with the excitation power set to 0 and "
+            "save one numbered background spectrum per Spectro position"
+        )
         self.cancel_button = QPushButton("Cancel", self)
         self.cancel_button.setEnabled(False)
         self.progress = QProgressBar(self)
@@ -554,6 +690,7 @@ class PLMappingWidget(QWidget):
         form.addRow("HDF5 output", output_row)
         buttons = QHBoxLayout()
         buttons.addWidget(self.start_button)
+        buttons.addWidget(self.background_button)
         buttons.addWidget(self.cancel_button)
         layout = QVBoxLayout(self)
         layout.addWidget(self.sample_group)
@@ -565,6 +702,7 @@ class PLMappingWidget(QWidget):
 
         self.browse_button.clicked.connect(self._choose_path)
         self.start_button.clicked.connect(self.start_mapping)
+        self.background_button.clicked.connect(self.get_background)
         self.cancel_button.clicked.connect(self.cancel_mapping)
         self._mmc.events.systemConfigurationLoaded.connect(self.refresh_devices)
         self.refresh_devices()
@@ -629,15 +767,32 @@ class PLMappingWidget(QWidget):
         except (ValueError, FileExistsError) as exc:
             self.status.setText(str(exc))
             return
+        self._start_worker(_PLMapWorker(self._mmc, config), config, "Mapping")
+
+    def get_background(self) -> None:
+        """Acquire one background spectrum per Spectro stage position."""
+        try:
+            config = self._configuration()
+        except (ValueError, FileExistsError) as exc:
+            self.status.setText(str(exc))
+            return
+        self._start_worker(_PLBackgroundWorker(self._mmc, config), config, "Background")
+
+    def _start_worker(
+        self,
+        worker: _PLMapWorker | _PLBackgroundWorker,
+        config: PLMapConfig,
+        task: str,
+    ) -> None:
         self.path.setText(str(config.output_path))
         self.progress.setValue(0)
-        worker = _PLMapWorker(self._mmc, config)
         worker.progressChanged.connect(self._on_progress)
         worker.failed.connect(self._on_failed)
         worker.statusChanged.connect(self._on_finished)
         self._worker = worker
+        self._task = task
         self._set_acquiring(True)
-        self.status.setText("Mapping in progress")
+        self.status.setText(f"{task} in progress")
         worker.start()
 
     def cancel_mapping(self) -> None:
@@ -653,17 +808,18 @@ class PLMappingWidget(QWidget):
     def _on_finished(self, status: str) -> None:
         self._set_acquiring(False)
         if status == "complete":
-            self.status.setText("Mapping complete")
+            self.status.setText(f"{self._task} complete")
         elif status == "canceled":
-            self.status.setText("Mapping canceled")
+            self.status.setText(f"{self._task} canceled")
         elif status == "error" and not self.status.text().startswith("Error:"):
-            self.status.setText("Mapping failed")
+            self.status.setText(f"{self._task} failed")
 
     def _on_failed(self, message: str) -> None:
         self.status.setText(f"Error: {message}")
 
     def _set_acquiring(self, acquiring: bool) -> None:
         self.start_button.setEnabled(not acquiring)
+        self.background_button.setEnabled(not acquiring)
         self.cancel_button.setEnabled(acquiring)
         for group in (self.sample_group, self.spectro_group):
             group.setEnabled(not acquiring)
