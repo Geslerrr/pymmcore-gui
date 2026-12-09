@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pymmcore_plus import CMMCorePlus
 
-from pymmcore_gui._settings import Settings
+from pymmcore_gui._settings import Settings, settings_events
 from pymmcore_gui._qt.QtCore import QSignalBlocker, Signal
 from pymmcore_gui._qt.QtWidgets import (
     QDoubleSpinBox,
@@ -152,6 +152,7 @@ class AccumulationNumberWidget(QWidget):
         layout.addWidget(self.spin_box)
 
         self.spin_box.valueChanged.connect(self._on_value_changed)
+        settings_events().changed.connect(self._on_settings_changed)
 
     def get_value(self) -> int:
         """Return the configured number of accumulations."""
@@ -164,5 +165,10 @@ class AccumulationNumberWidget(QWidget):
     def _on_value_changed(self, value: int) -> None:
         self.valueChanged.emit(value)
         settings = Settings.instance()
-        settings.accumulation_number = value
-        settings.flush()
+        if settings.update(accumulation_number=value):
+            settings.flush()
+
+    def _on_settings_changed(self, changed: frozenset[str]) -> None:
+        """Follow changes made elsewhere (e.g. in the settings dialog)."""
+        if "accumulation_number" in changed:
+            self.spin_box.setValue(Settings.instance().accumulation_number)

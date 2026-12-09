@@ -81,6 +81,8 @@ test = [
     "pytest-qt>=4.4.0",
     "pytest-order>=1.3.0",
 ]
+# for notebooks/pl_map_analysis.ipynb:  uv sync --group analysis
+analysis = ["jupyterlab>=4.2", "nbformat>=5", "plotly>=5.22", "scipy>=1.13"]
 dev = [
     { include-group = "test" },
     "diff-cover>=9.2.4",
@@ -147,6 +149,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "src/pymmcore_gui/_qt/**/*.py" = ["F401", "F403", "F405"]
 "tests/*.py" = ["D", "S"]
+"notebooks/*" = ["D", "E501"]
 "_cli.py" = ["B008"]
 
 # https://docs.astral.sh/ruff/formatter/

@@ -2,6 +2,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 from pydantic_settings import BaseSettings
 
 from pymmcore_gui import _settings
@@ -17,6 +18,41 @@ def test_settings() -> None:
     # (this is important for backwards compatibility)
     v = SettingsV1(random_value="asdf")  # pyright: ignore[reportCallIssue]
     assert not hasattr(v, "random_value")
+
+
+def test_settings_update() -> None:
+    settings = SettingsV1()
+    received: list[frozenset[str]] = []
+    events = _settings.settings_events()
+
+    def _on_changed(names: frozenset[str]) -> None:
+        received.append(names)
+
+    events.changed.connect(_on_changed)
+    try:
+        # only the fields that actually changed are reported, values are coerced
+        changed = settings.update(
+            accumulation_number=3, last_config="cfg.cfg", fallback_to_demo_config=False
+        )
+        assert changed == {"accumulation_number", "last_config"}
+        assert settings.accumulation_number == 3
+        assert settings.last_config == Path("cfg.cfg")
+        assert received == [changed]
+
+        # no change, no notification
+        assert not settings.update(accumulation_number=3)
+        assert len(received) == 1
+
+        # invalid values are rejected, and nothing at all is applied
+        with pytest.raises(ValidationError):
+            settings.update(send_error_reports=True, accumulation_number=0)
+        assert settings.accumulation_number == 3
+        assert settings.send_error_reports is None
+        with pytest.raises(ValidationError):
+            settings.update(not_a_setting=1)
+        assert len(received) == 1
+    finally:
+        events.changed.disconnect(_on_changed)
 
 
 def test_user_settings(tmp_path: Path) -> None:

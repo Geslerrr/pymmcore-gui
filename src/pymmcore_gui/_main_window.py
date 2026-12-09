@@ -154,7 +154,7 @@ class MicroManagerGUI(QMainWindow):
     # Menus are a mapping of strings to either a list of ActionKeys or a callable
     # that takes a CMMCorePlus instance and QMainWindow and returns a QMenu.
     MENUS: Mapping[str, MenuDictValue] = {
-        Menu.PYMM_GUI: [WidgetAction.ABOUT],
+        Menu.PYMM_GUI: [WidgetAction.ABOUT, None, WidgetAction.SETTINGS],
         Menu.WINDOW: _create_window_menu,
         Menu.DEVICE: [
             WidgetAction.PROP_BROWSER,
