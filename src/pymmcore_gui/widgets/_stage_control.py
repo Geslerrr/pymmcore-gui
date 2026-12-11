@@ -20,6 +20,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QWidget,
 )
 from pymmcore_gui._settings import Settings
+from pymmcore_gui._stage_guard import GuardedCore
 
 STAGE_DEVICES = {DeviceType.Stage, DeviceType.XYStage}
 
@@ -138,6 +139,10 @@ class StagesControlWidget(QWidget):
         """Home stage `name` in a worker thread, after confirmation."""
         if name in self._homing:
             return
+        if isinstance(self._mmc, GuardedCore):
+            if reason := self._mmc.homing_refusal():
+                QMessageBox.warning(self, "Home stage", reason)
+                return
         answer = QMessageBox.question(
             self,
             "Home stage",

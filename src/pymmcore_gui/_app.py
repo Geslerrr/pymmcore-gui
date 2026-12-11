@@ -17,6 +17,7 @@ from pymmcore_gui._qt.QtCore import QTimer, Signal
 from pymmcore_gui._qt.QtGui import QIcon
 from pymmcore_gui._qt.QtWidgets import QApplication, QCheckBox, QMessageBox, QWidget
 from pymmcore_gui._settings import Settings
+from pymmcore_gui._stage_guard import StageMoveRefusedError
 
 from . import _sentry
 
@@ -277,6 +278,9 @@ EXCEPTION_LOG: list[ExcTuple] = []
 def ndv_excepthook(
     exc_type: type[BaseException], exc_value: BaseException, tb: TracebackType | None
 ) -> None:
+    if isinstance(exc_value, StageMoveRefusedError):
+        return  # not an error, and the main window tells the user about it
+
     EXCEPTION_LOG.append((exc_type, exc_value, tb))
     _print_exception(exc_type, exc_value, tb)
     if sig := getattr(QApplication.instance(), "exceptionRaised", None):

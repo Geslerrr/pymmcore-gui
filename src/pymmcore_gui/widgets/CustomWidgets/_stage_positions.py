@@ -19,6 +19,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QWidget,
 )
 from pymmcore_gui._settings import Settings
+from pymmcore_gui._stage_guard import StageMoveRefusedError
 
 # Positions are in µm; 4 decimals (0.1 nm) is finer than any stage resolves and
 # hides float noise such as 0.600000000001.
@@ -175,6 +176,9 @@ class StagePositionsWidget(QWidget):
                 else:
                     self._mmc.setPosition(stage, float(position[0]))
                 self._mmc.waitForDevice(stage)
+        except StageMoveRefusedError as e:
+            # the main window asks whether to move anyway: if so, start over
+            e.retry = partial(self._go_to_item, item)
         except Exception as e:
             QMessageBox.warning(self, "Move stage", str(e))
 

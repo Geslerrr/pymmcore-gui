@@ -17,6 +17,7 @@ from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
 
 from ._settings import Settings
+from ._stage_guard import StageMoveRefusedError
 
 if TYPE_CHECKING:
     from sentry_sdk._types import (
@@ -182,6 +183,8 @@ def install_error_reporter() -> None:  # pragma: no cover
         # modified event object or nothing to skip reporting the event.
         # This can be used, for instance, for manual PII stripping before sending.
         before_send=strip_sensitive_data,
+        # this is how the app keeps stages from making unsafe moves
+        ignore_errors=[StageMoveRefusedError],
         debug=DEBUG,
         # Set profiles_sample_rate to 1.0 to profile 100%
         # of sampled transactions.

@@ -21,6 +21,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QDialog,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QStatusBar,
     QToolBar,
@@ -31,6 +32,7 @@ from pymmcore_gui.widgets.CustomWidgets._custom_menu import CustomMenu
 from ._ndv_viewers import NDVViewersManager
 from ._notification_manager import NotificationManager
 from ._settings import Settings
+from ._stage_guard import StageMoveRefusedError, install_stage_guard
 from .actions import CoreAction, QCoreAction, WidgetAction, WidgetActionInfo
 from .actions._action_info import ActionInfo
 from .widgets._custom_log import CustomLog
@@ -190,7 +192,12 @@ class MicroManagerGUI(QMainWindow):
         # get global CMMCorePlus instance
         # NOTE If we create the core, we are responsible for cleaning it up
         self._owns_mmcore = mmcore is None
-        self._mmc = mmcore or CMMCorePlus.instance()
+        self._mmc = install_stage_guard(mmcore or CMMCorePlus.instance())
+        self._showing_refused_move = False
+        # queued, so that a message never opens in the middle of a move
+        self._mmc.guard_signals.moveRefused.connect(
+            self._on_move_refused, Qt.ConnectionType.QueuedConnection
+        )
         self._mmc.events.systemConfigurationLoaded.connect(
             self._on_system_config_loaded
         )
@@ -590,6 +597,37 @@ class MicroManagerGUI(QMainWindow):
 
     def _on_previewer_created(self, dock_widget: CDockWidget) -> None:
         self.dock_manager.addDockWidgetTabToArea(dock_widget, self._central_dock_area)
+
+    def _on_move_refused(self, error: StageMoveRefusedError) -> None:
+        """Ask whether to make a stage move that was refused, or say that it was."""
+        # opening the message takes the focus from the position box that asked for the
+        # move, which makes it ask again
+        if self._showing_refused_move:
+            return
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Protect the objective")
+        box.setText(str(error))
+        move_anyway = None
+        if error.retry is None:
+            box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        else:
+            move_anyway = box.addButton(
+                "Move anyway", QMessageBox.ButtonRole.AcceptRole
+            )
+            box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+
+        self._showing_refused_move = True
+        try:
+            box.exec()
+        finally:
+            self._showing_refused_move = False
+            box.deleteLater()
+
+        if error.retry is not None and box.clickedButton() is move_anyway:
+            with self._mmc.confirmed_moves():
+                error.retry()
 
     def _on_exception(self, exc: BaseException) -> None:
         """Show a notification when an exception is raised."""

@@ -3,12 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pymmcore_plus import CMMCorePlus, DeviceType
+
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -21,6 +24,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QWidget,
 )
 from pymmcore_gui._settings import SETTINGS_FILE_NAME, Settings
+from pymmcore_gui._stage_guard import MAX_STEP_UP_UM, high_magnification_presets
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,6 +34,9 @@ FIELDS = (
     "last_config",
     "fallback_to_demo_config",
     "accumulation_number",
+    "pl_map_default_parameters_file",
+    "protected_z_stage",
+    "z_limit_um",
     "send_error_reports",
 )
 """Names of the settings that can be edited in the `SettingsDialog`."""
@@ -47,6 +54,22 @@ def _tristate_combo(
     return combo
 
 
+def _high_magnification_info(core: CMMCorePlus) -> str:
+    """Describe how the app protects a 100x objective, with the current config."""
+    if not (group := core.getChannelGroup()):
+        return "The 100x checks are off: there is no active channel group."
+    if not (presets := high_magnification_presets(core)):
+        return (
+            "The 100x checks are off: the active channel group "
+            f"({group}) has no 100x preset."
+        )
+    return (
+        f"With {' or '.join(presets)} selected in the active channel group ({group}), "
+        f"the app also warns before moving up more than {MAX_STEP_UP_UM} µm, and "
+        "blocks homing."
+    )
+
+
 class SettingsDialog(QDialog):
     """Dialog to edit the general application settings.
 
@@ -55,8 +78,11 @@ class SettingsDialog(QDialog):
     buttons).
     """
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, parent: QWidget | None = None, *, mmcore: CMMCorePlus | None = None
+    ) -> None:
         super().__init__(parent)
+        mmcore = mmcore or CMMCorePlus.instance()
         self.setWindowTitle("Settings")
 
         # STARTUP
@@ -91,6 +117,49 @@ class SettingsDialog(QDialog):
         acquisition_form = QFormLayout(acquisition)
         acquisition_form.addRow("Number of scans:", self.accumulation_number)
 
+        self.pl_map_default_parameters_file = QLineEdit(self)
+        self.pl_map_default_parameters_file.setPlaceholderText(
+            "None (restore the last session)"
+        )
+        self.pl_map_default_parameters_file.setClearButtonEnabled(True)
+        self.pl_map_default_parameters_file.setToolTip(
+            "PL map parameters file (exported from the PL Mapping widget) that is "
+            "loaded on startup.\nLeave empty to restore the parameters from the "
+            "last session."
+        )
+        self.pl_map_browse_button = QPushButton("Browse...", self)
+        self.pl_map_browse_button.clicked.connect(self._browse_pl_map_parameters)
+        pl_map_row = QHBoxLayout()
+        pl_map_row.addWidget(self.pl_map_default_parameters_file, 1)
+        pl_map_row.addWidget(self.pl_map_browse_button)
+        acquisition_form.addRow("Default PL map parameters:", pl_map_row)
+
+        # SAFETY
+        self.protected_z_stage = QComboBox(self)
+        self.protected_z_stage.addItem("Default stage in Stage Control", None)
+        for stage in mmcore.getLoadedDevicesOfType(DeviceType.Stage):
+            self.protected_z_stage.addItem(stage, stage)
+
+        self.z_limit_enabled = QCheckBox(self)
+        self.z_limit_um = QDoubleSpinBox(self)
+        self.z_limit_um.setDecimals(3)
+        self.z_limit_um.setRange(-1_000_000, 1_000_000)
+        self.z_limit_um.setSuffix(" µm")
+        self.z_limit_um.setEnabled(False)
+        self.z_limit_enabled.toggled.connect(self.z_limit_um.setEnabled)
+        z_limit_row = QHBoxLayout()
+        z_limit_row.addWidget(self.z_limit_enabled)
+        z_limit_row.addWidget(self.z_limit_um, 1)
+
+        self.high_magnification_info = QLabel(_high_magnification_info(mmcore), self)
+        self.high_magnification_info.setWordWrap(True)
+
+        safety = QGroupBox("Safety", self)
+        safety_form = QFormLayout(safety)
+        safety_form.addRow("Z stage to protect:", self.protected_z_stage)
+        safety_form.addRow("Warn before moving above:", z_limit_row)
+        safety_form.addRow(self.high_magnification_info)
+
         # ERROR REPORTING
         self.send_error_reports = _tristate_combo(
             "Ask on next startup", "Enabled", "Disabled", self
@@ -123,6 +192,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(startup)
         layout.addWidget(acquisition)
+        layout.addWidget(safety)
         layout.addWidget(reporting)
         layout.addWidget(settings_file)
         layout.addWidget(self.button_box)
@@ -167,10 +237,29 @@ class SettingsDialog(QDialog):
             self.fallback_to_demo_config.setChecked(values["fallback_to_demo_config"])
         if "accumulation_number" in values:
             self.accumulation_number.setValue(values["accumulation_number"])
+        if "pl_map_default_parameters_file" in values:
+            pl_map_file = values["pl_map_default_parameters_file"]
+            self.pl_map_default_parameters_file.setText(
+                str(pl_map_file) if pl_map_file else ""
+            )
+        if "protected_z_stage" in values:
+            self._set_protected_z_stage(values["protected_z_stage"])
+        if "z_limit_um" in values:
+            z_limit = values["z_limit_um"]
+            self.z_limit_enabled.setChecked(z_limit is not None)
+            self.z_limit_um.setValue(0 if z_limit is None else z_limit)
         if "send_error_reports" in values:
             self.send_error_reports.setCurrentIndex(
                 _TRISTATE.index(values["send_error_reports"])
             )
+
+    def _set_protected_z_stage(self, stage: str | None) -> None:
+        index = self.protected_z_stage.findData(stage) if stage else 0
+        if index < 0:
+            # keep a stage that is not in the current config
+            self.protected_z_stage.addItem(f"{stage} (not loaded)", stage)
+            index = self.protected_z_stage.count() - 1
+        self.protected_z_stage.setCurrentIndex(index)
 
     def apply(self) -> None:
         """Apply the form to the global settings and write them to disk."""
