@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 from pymmcore_plus import CMMCorePlus, DeviceType
@@ -14,7 +15,7 @@ from useq import GridWidthHeight, MDAEvent, MDASequence
 
 from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
-from pymmcore_gui._qt.QtCore import QThread, Signal
+from pymmcore_gui._qt.QtCore import QThread, QTimer, Signal
 from pymmcore_gui._qt.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -34,7 +35,7 @@ from pymmcore_gui._qt.QtWidgets import (
 from pymmcore_gui._settings import Settings
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
 
@@ -762,7 +763,102 @@ class _PLBackgroundWorker(QThread):
             self.statusChanged.emit(current_status)
 
 
+PARAMETERS_FORMAT = "pymmcore-gui/pl-map-parameters"
+PARAMETERS_VERSION = 1
+_ANCHORS: tuple[str, ...] = get_args(Anchor)
+_MODES: tuple[str, ...] = get_args(MapMode)
+_SCAN_KEYS = ("sample_scan", "spectro_scan", "piezo_scan")
+_TEXT_KEYS = ("excitation_device", "sample_name", "note", "output_path")
+
+
+def _positive_number(value: object, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"{where} must be a number, not {value!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{where} must be greater than zero, not {value!r}")
+    return float(value)
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{where} must be text, not {value!r}")
+    return value
+
+
+def parse_parameters(data: object) -> dict[str, Any]:
+    """Validate PL map widget parameters and return the recognised ones.
+
+    Every key is optional, so a file may hold only part of the parameters; unknown
+    keys are ignored.  Raise ValueError if a recognised value is invalid or the
+    data is not PL map parameters.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("PL map parameters must be a JSON object")
+    fmt = data.get("format", PARAMETERS_FORMAT)
+    if fmt != PARAMETERS_FORMAT:
+        raise ValueError(f"Not a PL map parameters file (format {fmt!r})")
+    version = data.get("version", PARAMETERS_VERSION)
+    if not isinstance(version, int) or version > PARAMETERS_VERSION:
+        raise ValueError(
+            f"PL map parameters version {version!r} is not supported "
+            f"(supported up to {PARAMETERS_VERSION})"
+        )
+    result: dict[str, Any] = {}
+    if "mode" in data:
+        if data["mode"] not in _MODES:
+            raise ValueError(f"Unknown map mode {data['mode']!r}")
+        result["mode"] = data["mode"]
+    for key in _SCAN_KEYS:
+        if key not in data:
+            continue
+        scan = data[key]
+        if not isinstance(scan, dict):
+            raise ValueError(f"{key} must be a JSON object")
+        parsed: dict[str, Any] = {}
+        if "stage" in scan:
+            parsed["stage"] = _text(scan["stage"], f"{key}.stage")
+        for name in ("width_um", "height_um", "step_um"):
+            if name in scan:
+                parsed[name] = _positive_number(scan[name], f"{key}.{name}")
+        if "anchor" in scan:
+            if scan["anchor"] not in _ANCHORS:
+                raise ValueError(f"{key}.anchor must be one of {list(_ANCHORS)}")
+            parsed["anchor"] = scan["anchor"]
+        result[key] = parsed
+    if "exposure_ms" in data:
+        result["exposure_ms"] = _positive_number(data["exposure_ms"], "exposure_ms")
+    if "integrated_scans" in data:
+        scans = data["integrated_scans"]
+        if isinstance(scans, bool) or not isinstance(scans, int) or scans < 1:
+            raise ValueError(f"integrated_scans must be an integer >= 1, not {scans!r}")
+        result["integrated_scans"] = scans
+    for key in _TEXT_KEYS:
+        if key in data:
+            result[key] = _text(data[key], key)
+    if not result:
+        raise ValueError("No PL map parameters found")
+    return result
+
+
+def read_parameters_file(path: str | Path) -> dict[str, Any]:
+    """Read and validate a PL map parameters JSON file."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} is not a valid JSON file: {exc}") from exc
+    return parse_parameters(data)
+
+
+def write_parameters_file(path: str | Path, parameters: Mapping[str, Any]) -> None:
+    """Write PL map parameters to a JSON file."""
+    Path(path).write_text(json.dumps(dict(parameters), indent=2), encoding="utf-8")
+
+
 class _StageScanGroup(QGroupBox):
+    changed = Signal()
+    """Emitted when the user (or `set_parameters`) changes a scan parameter."""
+
     def __init__(
         self,
         title: str,
@@ -777,6 +873,12 @@ class _StageScanGroup(QGroupBox):
         self.width = self._spin(width_um)
         self.height = self._spin(height_um)
         self.step = self._spin(step_um)
+        # typed access to the spins (`width`/`height` shadow QWidget methods)
+        self._spins: dict[str, QDoubleSpinBox] = {
+            "width_um": self.width,
+            "height_um": self.height,
+            "step_um": self.step,
+        }
         self.anchor = QComboBox(self)
         self.anchor.addItems(
             ["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
@@ -787,6 +889,46 @@ class _StageScanGroup(QGroupBox):
         layout.addRow("Height (µm)", self.height)
         layout.addRow("Step (µm)", self.step)
         layout.addRow("Position anchor", self.anchor)
+        # Stage to select once it is loaded (kept across config reloads).
+        self.preferred_stage = ""
+        self.stage.activated.connect(self._on_stage_chosen)
+        for spin in self._spins.values():
+            spin.valueChanged.connect(self.changed)
+        self.anchor.currentIndexChanged.connect(self.changed)
+
+    def _on_stage_chosen(self, *_: object) -> None:
+        self.preferred_stage = self.stage.currentText()
+        self.changed.emit()
+
+    def select_stage(self, stages: Sequence[str]) -> None:
+        """Fill the stage list, keeping the preferred or the current stage."""
+        previous = self.stage.currentText()
+        self.stage.clear()
+        self.stage.addItems(list(stages))
+        for name in (self.preferred_stage, previous):
+            if name and name in stages:
+                self.stage.setCurrentText(name)
+                break
+
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage.currentText() or self.preferred_stage,
+            **{key: spin.value() for key, spin in self._spins.items()},
+            "anchor": self.anchor.currentText(),
+        }
+
+    def set_parameters(self, parameters: Mapping[str, Any]) -> None:
+        """Apply parameters validated by `parse_parameters`; missing keys are kept."""
+        if stage := parameters.get("stage"):
+            self.preferred_stage = stage
+            if self.stage.findText(stage) >= 0:
+                self.stage.setCurrentText(stage)
+        for key, spin in self._spins.items():
+            if key in parameters:
+                spin.setValue(parameters[key])
+        if "anchor" in parameters:
+            self.anchor.setCurrentText(parameters["anchor"])
+        self.changed.emit()
 
     @staticmethod
     def _spin(value: float) -> QDoubleSpinBox:
@@ -862,6 +1004,13 @@ class PLMappingWidget(QWidget):
         self.background_button = QPushButton("Get background", self)
         self.cancel_button = QPushButton("Cancel", self)
         self.cancel_button.setEnabled(False)
+        self.import_button = QPushButton("Import parameters…", self)
+        self.import_button.setToolTip("Load scan parameters from a JSON file")
+        self.export_button = QPushButton("Export parameters…", self)
+        self.export_button.setToolTip(
+            "Save the current scan parameters to a JSON file.\nSet such a file in "
+            "Settings > Default PL map parameters to load it on every startup."
+        )
         self.progress = QProgressBar(self)
         self.status = QLabel("Ready", self)
 
@@ -881,7 +1030,11 @@ class PLMappingWidget(QWidget):
         buttons.addWidget(self.cancel_button)
         mode_row = QFormLayout()
         mode_row.addRow("Map mode", self.mode)
+        parameter_buttons = QHBoxLayout()
+        parameter_buttons.addWidget(self.import_button)
+        parameter_buttons.addWidget(self.export_button)
         layout = QVBoxLayout(self)
+        layout.addLayout(parameter_buttons)
         layout.addLayout(mode_row)
         layout.addWidget(self.sample_group)
         layout.addWidget(self.spectro_group)
@@ -895,32 +1048,183 @@ class PLMappingWidget(QWidget):
         self.start_button.clicked.connect(self.start_mapping)
         self.background_button.clicked.connect(self.get_background)
         self.cancel_button.clicked.connect(self.cancel_mapping)
+        self.import_button.clicked.connect(lambda: self.import_parameters())
+        self.export_button.clicked.connect(lambda: self.export_parameters())
         self.mode.currentIndexChanged.connect(self._on_mode_changed)
         self._on_mode_changed()
+        # Excitation device to select once it is loaded.
+        self._preferred_excitation = ""
+        self.excitation.activated.connect(self._on_excitation_chosen)
         self._mmc.events.systemConfigurationLoaded.connect(self.refresh_devices)
         self.refresh_devices()
+
+        # Parameters persist between sessions: the settings are updated on every
+        # change and written to disk shortly after the last one.
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(500)
+        self._flush_timer.timeout.connect(lambda: Settings.instance().flush())
+        self._restoring = True
+        try:
+            self._load_startup_parameters()
+        finally:
+            self._restoring = False
+        self.mode.currentIndexChanged.connect(self._remember_parameters)
+        for group in (self.sample_group, self.spectro_group, self.piezo_group):
+            group.changed.connect(self._remember_parameters)
+        self.exposure.valueChanged.connect(self._remember_parameters)
+        self.integrated_scans.valueChanged.connect(self._remember_parameters)
+        self.sample_name.textChanged.connect(self._remember_parameters)
+        self.note.textChanged.connect(self._remember_parameters)
+        self.path.textChanged.connect(self._remember_parameters)
 
     def refresh_devices(self, *_: object) -> None:
         """Refresh stage and excitation choices after hardware config changes."""
         stages = list(self._mmc.getLoadedDevicesOfType(DeviceType.XYStage))
         devices = list(self._mmc.getLoadedDevices())
-        for combo in (
-            self.sample_group.stage,
-            self.spectro_group.stage,
-            self.piezo_group.stage,
-        ):
-            previous = combo.currentText()
-            combo.clear()
-            combo.addItems(stages)
-            if previous in stages:
-                combo.setCurrentText(previous)
+        for group in (self.sample_group, self.spectro_group, self.piezo_group):
+            group.select_stage(stages)
         previous_excitation = self.excitation.currentText()
         self.excitation.clear()
-        self.excitation.addItems(
-            [str(device) for device in devices if str(device).casefold() != "core"]
-        )
-        if previous_excitation:
-            self.excitation.setCurrentText(previous_excitation)
+        excitations = [
+            str(device) for device in devices if str(device).casefold() != "core"
+        ]
+        self.excitation.addItems(excitations)
+        for name in (self._preferred_excitation, previous_excitation):
+            if name and name in excitations:
+                self.excitation.setCurrentText(name)
+                break
+
+    def _on_excitation_chosen(self, *_: object) -> None:
+        self._preferred_excitation = self.excitation.currentText()
+        self._remember_parameters()
+
+    # ----------------------------- parameters -----------------------------
+
+    def parameters(self) -> dict[str, Any]:
+        """Return the widget's parameters as a JSON-serialisable dict."""
+        return {
+            "format": PARAMETERS_FORMAT,
+            "version": PARAMETERS_VERSION,
+            "mode": self.current_mode(),
+            "sample_scan": self.sample_group.parameters(),
+            "spectro_scan": self.spectro_group.parameters(),
+            "piezo_scan": self.piezo_group.parameters(),
+            "exposure_ms": self.exposure.value(),
+            "integrated_scans": self.integrated_scans.value(),
+            "excitation_device": (
+                self.excitation.currentText() or self._preferred_excitation
+            ),
+            "sample_name": self.sample_name.text(),
+            "note": self.note.toPlainText(),
+            "output_path": self.path.text(),
+        }
+
+    def set_parameters(self, parameters: Mapping[str, Any]) -> None:
+        """Validate and apply parameters; keys that are missing are left as they are.
+
+        Raise ValueError (and change nothing) if any value is invalid.  Stages and
+        the excitation device that are not loaded yet are selected once they are.
+        """
+        params = parse_parameters(dict(parameters))
+        if "mode" in params:
+            self.mode.setCurrentIndex(self.mode.findData(params["mode"]))
+        for key, group in zip(
+            _SCAN_KEYS,
+            (self.sample_group, self.spectro_group, self.piezo_group),
+            strict=True,
+        ):
+            if key in params:
+                group.set_parameters(params[key])
+        if "exposure_ms" in params:
+            self.exposure.setValue(params["exposure_ms"])
+        if "integrated_scans" in params:
+            self.integrated_scans.setValue(params["integrated_scans"])
+        if excitation := params.get("excitation_device"):
+            self._preferred_excitation = excitation
+            if self.excitation.findText(excitation) >= 0:
+                self.excitation.setCurrentText(excitation)
+        if "sample_name" in params:
+            self.sample_name.setText(params["sample_name"])
+        if "note" in params:
+            self.note.setPlainText(params["note"])
+        if "output_path" in params:
+            self.path.setText(params["output_path"])
+        self._remember_parameters()
+
+    def import_parameters(self, path: str | Path | None = None) -> bool:
+        """Load parameters from a JSON file (ask for it if `path` is None)."""
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Import PL map parameters",
+                str(Path(self.path.text()).parent) if self.path.text() else "",
+                "PL map parameters (*.json);;All files (*)",
+            )
+            if not path:
+                return False
+        try:
+            self.set_parameters(read_parameters_file(path))
+        except (OSError, ValueError) as exc:
+            self.status.setText(f"Could not import parameters: {exc}")
+            return False
+        self.status.setText(f"Imported parameters from {Path(path).name}")
+        return True
+
+    def export_parameters(self, path: str | Path | None = None) -> bool:
+        """Save the parameters to a JSON file (ask for it if `path` is None)."""
+        if path is None:
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export PL map parameters",
+                str(Path(self.path.text()).with_suffix(".json"))
+                if self.path.text()
+                else "pl_map_parameters.json",
+                "PL map parameters (*.json)",
+            )
+            if not path:
+                return False
+        path = Path(path)
+        if not path.suffix:
+            path = path.with_suffix(".json")
+        try:
+            write_parameters_file(path, self.parameters())
+        except OSError as exc:
+            self.status.setText(f"Could not export parameters: {exc}")
+            return False
+        self.status.setText(f"Exported parameters to {path.name}")
+        return True
+
+    def _load_startup_parameters(self) -> None:
+        """Load the default parameters file from settings, else the last session."""
+        settings = Settings.instance()
+        if default_file := settings.pl_map_default_parameters_file:
+            if self.import_parameters(default_file):
+                self.status.setText(f"Loaded default parameters from {default_file}")
+                return
+            # keep the import error visible, and fall back to the last session
+            error = self.status.text()
+        else:
+            error = ""
+        if settings.pl_map_parameters:
+            try:
+                self.set_parameters(settings.pl_map_parameters)
+            except ValueError as exc:
+                logger.warning("Ignoring saved PL map parameters: %s", exc)
+        self.status.setText(error or "Ready")
+
+    def _remember_parameters(self, *_: object) -> None:
+        """Store the parameters in the settings so the next session restores them."""
+        if self._restoring:
+            return
+        if Settings.instance().update(pl_map_parameters=self.parameters()):
+            self._flush_timer.start()
+
+    def _flush_parameters(self) -> None:
+        self._remember_parameters()
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+            Settings.instance().flush()
 
     def current_mode(self) -> MapMode:
         """Return the selected map mode ("spectro", "piezo" or "piezo_only")."""
@@ -1052,6 +1356,7 @@ class PLMappingWidget(QWidget):
     def _set_acquiring(self, acquiring: bool) -> None:
         self.start_button.setEnabled(not acquiring)
         self.background_button.setEnabled(not acquiring)
+        self.import_button.setEnabled(not acquiring)
         self.cancel_button.setEnabled(acquiring)
         self.mode.setEnabled(not acquiring)
         for group in (self.sample_group, self.spectro_group, self.piezo_group):
@@ -1065,6 +1370,7 @@ class PLMappingWidget(QWidget):
         self.browse_button.setEnabled(not acquiring)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._flush_parameters()
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait()

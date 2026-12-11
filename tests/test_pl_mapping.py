@@ -22,12 +22,17 @@ from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     _PLMapWorker,
     _scan_order,
     build_mda_sequence,
+    parse_parameters,
+    read_parameters_file,
     scan_axes,
+    write_parameters_file,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from pymmcore_gui._settings import Settings
 
 
 @pytest.fixture(autouse=True)
@@ -914,3 +919,135 @@ def test_pl_background_uses_power_lower_limit(tmp_path: Path) -> None:
         ("Excitation", "PowerSetpoint", "0.5"),
         ("Excitation", "PowerSetpoint", "12.5"),
     ]
+
+
+def _xy_stage_devices(mmcore, monkeypatch: pytest.MonkeyPatch, stages: list[str]):
+    monkeypatch.setattr(
+        mmcore,
+        "getLoadedDevicesOfType",
+        lambda device_type: stages if device_type == DeviceType.XYStage else [],
+    )
+    monkeypatch.setattr(mmcore, "getLoadedDevices", lambda: ["Laser", "Camera"])
+
+
+def test_parse_parameters_validates_values() -> None:
+    assert parse_parameters({"mode": "piezo", "unknown": 1}) == {"mode": "piezo"}
+    assert parse_parameters({"sample_scan": {"width_um": 5, "anchor": "Center"}}) == {
+        "sample_scan": {"width_um": 5.0, "anchor": "Center"}
+    }
+    for bad in (
+        [],
+        {},
+        {"format": "something else", "mode": "piezo"},
+        {"version": 99, "mode": "piezo"},
+        {"mode": "sideways"},
+        {"sample_scan": {"step_um": 0}},
+        {"sample_scan": {"width_um": "wide"}},
+        {"piezo_scan": {"anchor": "Middle"}},
+        {"integrated_scans": 0},
+        {"exposure_ms": -1},
+        {"note": 5},
+    ):
+        with pytest.raises(ValueError):
+            parse_parameters(bad)
+
+
+def test_pl_mapping_parameters_export_import_roundtrip(
+    qtbot, mmcore, monkeypatch, tmp_path: Path
+) -> None:
+    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro", "Piezo"])
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
+    widget.sample_group.width.setValue(40)
+    widget.piezo_group.stage.setCurrentText("Piezo")
+    widget.piezo_group.step.setValue(0.05)
+    widget.piezo_group.anchor.setCurrentText("Lower left")
+    widget.exposure.setValue(123)
+    widget.integrated_scans.setValue(4)
+    widget.excitation.setCurrentText("Laser")
+    widget.sample_name.setText("S1")
+    widget.path.setText(str(tmp_path / "map.h5"))
+    file = tmp_path / "params.json"
+    assert widget.export_parameters(file)
+    exported = json.loads(file.read_text(encoding="utf-8"))
+    assert exported["format"] == "pymmcore-gui/pl-map-parameters"
+    assert exported["mode"] == "piezo"
+    assert exported["piezo_scan"]["stage"] == "Piezo"
+
+    other = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(other)
+    assert other.import_parameters(file)
+    assert other.parameters() == widget.parameters()
+    assert other.current_mode() == "piezo"
+    assert other.piezo_group.isVisibleTo(other)
+    assert other.piezo_group.anchor.currentText() == "Lower left"
+    assert other.integrated_scans.value() == 4
+
+    # a bad file changes nothing and reports the error
+    file.write_text('{"mode": "piezo", "exposure_ms": "slow"}', encoding="utf-8")
+    assert not other.import_parameters(file)
+    assert other.status.text().startswith("Could not import parameters")
+    assert other.exposure.value() == 123
+    assert not other.import_parameters(tmp_path / "missing.json")
+
+
+def test_pl_mapping_parameters_persist_between_sessions(
+    qtbot, mmcore, monkeypatch, settings: Settings
+) -> None:
+    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro", "Piezo"])
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    widget.spectro_group.height.setValue(7)
+    widget.note.setPlainText("keep me")
+    assert settings.pl_map_parameters["spectro_scan"]["height_um"] == 7
+    assert settings.pl_map_parameters["note"] == "keep me"
+
+    restored = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(restored)
+    assert restored.parameters() == widget.parameters()
+
+
+def test_pl_mapping_stage_restored_after_config_load(
+    qtbot, mmcore, monkeypatch, settings: Settings
+) -> None:
+    settings.pl_map_parameters = {"piezo_scan": {"stage": "Piezo"}}
+    _xy_stage_devices(mmcore, monkeypatch, ["XY"])
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    # not loaded yet: remembered, and still saved as the piezo stage
+    assert widget.parameters()["piezo_scan"]["stage"] == "XY"
+    assert widget.piezo_group.preferred_stage == "Piezo"
+
+    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Piezo"])
+    widget.refresh_devices()
+    assert widget.piezo_group.stage.currentText() == "Piezo"
+
+
+def test_pl_mapping_default_parameters_file_wins_on_startup(
+    qtbot, mmcore, monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro"])
+    settings.pl_map_parameters = {"exposure_ms": 50.0, "sample_name": "last"}
+    defaults = tmp_path / "defaults.json"
+    write_parameters_file(defaults, {"exposure_ms": 250.0, "mode": "piezo_only"})
+    assert read_parameters_file(defaults) == {
+        "exposure_ms": 250.0,
+        "mode": "piezo_only",
+    }
+    settings.pl_map_default_parameters_file = defaults
+
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    assert widget.exposure.value() == 250
+    assert widget.current_mode() == "piezo_only"
+    assert widget.sample_name.text() == ""
+    assert "defaults.json" in widget.status.text()
+
+    # an unreadable default file falls back to the last session, with an error
+    settings.pl_map_default_parameters_file = tmp_path / "gone.json"
+    fallback = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(fallback)
+    assert fallback.exposure.value() == 50
+    assert fallback.sample_name.text() == "last"
+    assert fallback.status.text().startswith("Could not import parameters")

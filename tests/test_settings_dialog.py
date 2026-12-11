@@ -3,12 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pymmcore_gui.widgets._exposure_time_widget import AccumulationNumberWidget
-
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._settings import Settings, settings_events
 from pymmcore_gui.widgets._exception_log import ExceptionLog
 from pymmcore_gui.widgets._settings_dialog import FIELDS, SettingsDialog
+from pymmcore_gui.widgets.CustomWidgets._exposure_time_widget import (
+    AccumulationNumberWidget,
+)
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
@@ -99,6 +100,9 @@ def test_settings_dialog_restore_defaults(qtbot: QtBot, settings: Settings) -> N
         "last_config": None,
         "fallback_to_demo_config": False,
         "accumulation_number": 1,
+        "pl_map_default_parameters_file": None,
+        "protected_z_stage": None,
+        "z_limit_um": None,
         "send_error_reports": None,
     }
     assert settings.accumulation_number == 9
@@ -132,3 +136,67 @@ def test_other_widgets_follow_settings_dialog(
     assert settings.accumulation_number == 6
     exception_log._send_errors.setCheckState(Qt.CheckState.Unchecked)
     assert settings.send_error_reports is False
+
+
+def test_settings_dialog_pl_map_default_parameters_file(
+    qtbot: QtBot, settings: Settings
+) -> None:
+    settings.pl_map_default_parameters_file = Path("defaults.json")
+    dialog = SettingsDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.pl_map_default_parameters_file.text() == "defaults.json"
+
+    dialog.pl_map_default_parameters_file.setText("  ")
+    dialog.apply()
+    assert settings.pl_map_default_parameters_file is None
+
+    dialog.pl_map_default_parameters_file.setText("other.json")
+    dialog.apply()
+    assert settings.pl_map_default_parameters_file == Path("other.json")
+
+
+def test_settings_dialog_safety(
+    qtbot: QtBot, mmcore: CMMCorePlus, settings: Settings
+) -> None:
+    dialog = SettingsDialog(mmcore=mmcore)
+    qtbot.addWidget(dialog)
+    stages = dialog.protected_z_stage
+    assert [stages.itemData(i) for i in range(stages.count())] == [None, "Z", "Z1"]
+    assert not dialog.z_limit_um.isEnabled()
+
+    stages.setCurrentText("Z1")
+    dialog.z_limit_enabled.setChecked(True)
+    dialog.z_limit_um.setValue(-12.345)
+    assert dialog.z_limit_um.isEnabled()
+    dialog.apply()
+    assert settings.protected_z_stage == "Z1"
+    assert settings.z_limit_um == -12.345
+
+    # a limit of 0 is not the same as no limit
+    dialog.z_limit_um.setValue(0)
+    dialog.apply()
+    assert settings.z_limit_um == 0
+    dialog.z_limit_enabled.setChecked(False)
+    dialog.apply()
+    assert settings.z_limit_um is None
+
+    # a stage that isn't in the current config is kept
+    settings.protected_z_stage = "other"
+    dialog = SettingsDialog(mmcore=mmcore)
+    qtbot.addWidget(dialog)
+    dialog.apply()
+    assert settings.protected_z_stage == "other"
+
+
+def test_settings_dialog_shows_100x_presets(qtbot: QtBot, mmcore: CMMCorePlus) -> None:
+    def _info() -> str:
+        dialog = SettingsDialog(mmcore=mmcore)
+        qtbot.addWidget(dialog)
+        return dialog.high_magnification_info.text()
+
+    assert "(Channel) has no 100x preset" in _info()
+    mmcore.setChannelGroup("Objective")
+    mmcore.defineConfig("Objective", "100X", "Objective", "State", "5")
+    assert _info().startswith("With 100X selected in the active channel group (Objec")
+    mmcore.setChannelGroup("")
+    assert "there is no active channel group" in _info()

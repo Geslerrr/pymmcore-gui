@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import partial
+
 from pymmcore_plus import CMMCorePlus, DeviceType
 
 from pymmcore_gui._qt.QtCore import Qt

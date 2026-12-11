@@ -219,9 +219,13 @@ class StagesControlWidget(QWidget):
             box.setSuffix(" nm")
             box.setToolTip(box.toolTip().replace("µm", "nm"))
             box.setDecimals(1)
+            # the limits are in um: rescale them, or the displayed position is
+            # clamped at 10 mm (and leaving the box moves the stage there)
+            box.setRange(box.minimum() * 1000, box.maximum() * 1000)
             box.editingFinished.disconnect(stage._move_absolute)
             box.editingFinished.connect(lambda s=stage: self._move_nm_absolute(s))
         stage._step.setSuffix(" nm")
+        stage._step.setMaximum(stage._step.maximum() * 1000)
         stage._step.setToolTip("Set step size in nm")
         stage._move_btns.moveRequested.disconnect(stage._on_move_requested)
         stage._move_btns.moveRequested.connect(

@@ -216,6 +216,14 @@ class SettingsV1(BaseMMSettings):
     stage_control_hidden: set[str] = Field(default_factory=set)
     stage_control_nm: set[str] = Field(default_factory=set)
     saved_stage_positions: list[dict[str, Any]] = Field(default_factory=list)
+    pl_map_parameters: dict[str, Any] = Field(default_factory=dict)
+    """PL mapping widget parameters from the last session."""
+    pl_map_default_parameters_file: Path | None = None
+    """PL map parameters file loaded on startup instead of the last session's."""
+    protected_z_stage: str | None = None
+    """Z stage that is checked before it moves up. None means the focus device."""
+    z_limit_um: float | None = None
+    """Ask before moving that stage above this position. None means never."""
 
     @property
     def version_tuple(self) -> tuple[int, int, str]:

@@ -242,7 +242,7 @@ def create_settings_widget(parent: QWidget) -> QWidget:
     """Create the application Settings dialog."""
     from pymmcore_gui.widgets._settings_dialog import SettingsDialog
 
-    return SettingsDialog(parent=parent)
+    return SettingsDialog(parent=parent, mmcore=_get_core(parent))
 
 
 # ######################## WidgetAction Enum #########################

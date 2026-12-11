@@ -133,6 +133,7 @@ class SettingsDialog(QDialog):
     def value(self) -> dict[str, Any]:
         """Return the state of the form, keyed by settings field name."""
         last_config = self.last_config.text().strip()
+        pl_map_file = self.pl_map_default_parameters_file.text().strip()
         return {
             "auto_load_last_config": _TRISTATE[
                 self.auto_load_last_config.currentIndex()
@@ -140,6 +141,13 @@ class SettingsDialog(QDialog):
             "last_config": Path(last_config) if last_config else None,
             "fallback_to_demo_config": self.fallback_to_demo_config.isChecked(),
             "accumulation_number": self.accumulation_number.value(),
+            "pl_map_default_parameters_file": (
+                Path(pl_map_file) if pl_map_file else None
+            ),
+            "protected_z_stage": self.protected_z_stage.currentData(),
+            "z_limit_um": (
+                self.z_limit_um.value() if self.z_limit_enabled.isChecked() else None
+            ),
             "send_error_reports": _TRISTATE[self.send_error_reports.currentIndex()],
         }
 
@@ -196,3 +204,15 @@ class SettingsDialog(QDialog):
         )
         if path:
             self.last_config.setText(str(Path(path)))
+
+    def _browse_pl_map_parameters(self) -> None:
+        """Choose the default PL map parameters file with a file dialog."""
+        current = self.pl_map_default_parameters_file.text().strip()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select a PL map parameters file",
+            str(Path(current).parent) if current else "",
+            "PL map parameters (*.json);;All files (*)",
+        )
+        if path:
+            self.pl_map_default_parameters_file.setText(str(Path(path)))

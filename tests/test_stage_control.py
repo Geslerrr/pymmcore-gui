@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
     from pytestqt.qtbot import QtBot
 
+    from pymmcore_gui._settings import Settings
+
 YES = QMessageBox.StandardButton.Yes
 NO = QMessageBox.StandardButton.No
 
