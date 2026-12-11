@@ -1,12 +1,12 @@
 from datetime import datetime
 
-from pymmcore_gui._qt.QtWidgets import QFileDialog
 from pymmcore_gui._qt.QtWidgets import (
     QDialog,
+    QFileDialog,
+    QHBoxLayout,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
-    QHBoxLayout,
 )
 
 
@@ -41,13 +41,9 @@ class CustomLog(QDialog):
         buttons.addWidget(save_button)
 
     def add_result(self, task: str, result: dict) -> None:
-        timestamp = datetime.now().astimezone().strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-        self.text.appendPlainText(
-            f"[{timestamp}] {task}"
-        )
+        self.text.appendPlainText(f"[{timestamp}] {task}")
 
         for key, value in result.items():
             self.text.appendPlainText(f"    {key}: {value}")
@@ -55,13 +51,9 @@ class CustomLog(QDialog):
         self.text.appendPlainText("")
 
     def add_error(self, task: str, message: str) -> None:
-        timestamp = datetime.now().astimezone().strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-        self.text.appendPlainText(
-            f"[{timestamp}] ERROR - {task}\n    {message}\n"
-        )
+        self.text.appendPlainText(f"[{timestamp}] ERROR - {task}\n    {message}\n")
 
     def save_log(self):
         filename, _ = QFileDialog.getSaveFileName(

@@ -37,6 +37,7 @@ classifiers = [
 ]
 dependencies = [
     "h5py>=3.11",
+    "jupyter>=1.1.1",
     "matplotlib>=3.8",
     "mplcursors>=0.7.1",
     "ndv[vispy]>=0.5.0rc4",
