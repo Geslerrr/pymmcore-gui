@@ -101,6 +101,9 @@ def test_settings_dialog_restore_defaults(qtbot: QtBot, settings: Settings) -> N
         "fallback_to_demo_config": False,
         "accumulation_number": 1,
         "pl_map_default_parameters_file": None,
+        "pl_map_tilt_pattern": "corners_center",
+        "pl_map_piezo_z_min_um": 0,
+        "pl_map_piezo_z_max_um": 100,
         "protected_z_stage": None,
         "z_limit_um": None,
         "send_error_reports": None,
@@ -200,3 +203,19 @@ def test_settings_dialog_shows_100x_presets(qtbot: QtBot, mmcore: CMMCorePlus) -
     assert _info().startswith("With 100X selected in the active channel group (Objec")
     mmcore.setChannelGroup("")
     assert "there is no active channel group" in _info()
+
+
+def test_settings_dialog_pl_map_tilt(qtbot: QtBot, settings: Settings) -> None:
+    settings.pl_map_tilt_pattern = "three_corners"
+    settings.pl_map_piezo_z_max_um = 80
+    dialog = SettingsDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.pl_map_tilt_pattern.currentText() == "3 corners"
+    assert dialog.pl_map_piezo_z_max_um.value() == 80
+
+    dialog.pl_map_tilt_pattern.setCurrentText("4 corners + center")
+    dialog.pl_map_piezo_z_min_um.setValue(-20)
+    dialog.apply()
+    assert settings.pl_map_tilt_pattern == "corners_center"
+    assert settings.pl_map_piezo_z_min_um == -20
+    assert settings.pl_map_piezo_z_max_um == 80

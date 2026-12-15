@@ -5,7 +5,7 @@ import logging
 import math
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -17,6 +17,7 @@ from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
 from pymmcore_gui._qt.QtCore import QThread, QTimer, Signal
 from pymmcore_gui._qt.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -32,10 +33,30 @@ from pymmcore_gui._qt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pymmcore_gui._settings import Settings
+from pymmcore_gui._settings import Settings, settings_events
+from pymmcore_gui._stage_guard import GuardedCore
+from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
+    PL_STAGES_GROUP,
+    POSITION_TOLERANCE_UM,
+    STILL_UM,
+    StageMover,
+    _config_settings,
+    focus_direction,
+    move_z,
+    read_pl_stages,
+)
+from pymmcore_gui.widgets.CustomWidgets._pl_tilt import (
+    TILT_PATTERNS,
+    TiltCheck,
+    TiltCheckCanceled,
+    TiltResult,
+    TiltStages,
+    check_points,
+    piezo_z_range,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping
 
     from pymmcore_gui._qt.QtGui import QCloseEvent
 
@@ -53,6 +74,17 @@ class ScanArea:
     height_um: float
     step_um: float
     anchor: Anchor
+    # Backlash take-up: how far the stage goes past a position to always reach it
+    # from the same direction. 0 moves straight there.
+    take_up_um: float = 0.0
+
+    @property
+    def approach(self) -> tuple[int, int]:
+        """Direction (1 or -1) in which the scan runs in X and Y."""
+        return (
+            -1 if self.anchor.endswith("right") else 1,
+            -1 if self.anchor.startswith("Upper") else 1,
+        )
 
 
 @dataclass(frozen=True)
@@ -75,6 +107,10 @@ class PLMapConfig:
     mode: MapMode = "spectro"
     piezo_stage: str = ""
     piezo_area: ScanArea | None = None
+    piezo_z_stage: str = ""
+    focus_z_stage: str = ""
+    # Tilt of the sample to correct with the piezo Z; None to leave the focus alone.
+    tilt: TiltResult | None = None
 
     @property
     def uses_piezo(self) -> bool:
@@ -144,16 +180,19 @@ def scan_axes(
 
 
 def _scan_order(
-    x_axis: np.ndarray, y_axis: np.ndarray, anchor: Anchor
+    x_axis: np.ndarray, y_axis: np.ndarray, anchor: Anchor, *, one_way: bool = False
 ) -> Iterator[tuple[int, int, float, float]]:
-    """Yield axis indexes and coordinates in row-wise serpentine order."""
+    """Yield axis indexes and coordinates row by row.
+
+    Rows alternate in direction (serpentine), or all run the same way if `one_way`.
+    """
     y_indices = list(range(len(y_axis)))
     x_indices = list(range(len(x_axis)))
     if anchor.startswith("Upper"):
         y_indices.reverse()
     first_x_reverse = anchor.endswith("right")
     for row, y_index in enumerate(y_indices):
-        reverse_x = first_x_reverse ^ bool(row % 2)
+        reverse_x = first_x_reverse ^ (bool(row % 2) and not one_way)
         columns = list(reversed(x_indices)) if reverse_x else x_indices
         for x_index in columns:
             yield y_index, x_index, float(x_axis[x_index]), float(y_axis[y_index])
@@ -220,15 +259,6 @@ def _optional_xy(mmc: CMMCorePlus, stage: str) -> tuple[float, float] | None:
     return (float(x), float(y))
 
 
-def _return_stage(mmc: CMMCorePlus, stage: str, position: tuple[float, float]) -> None:
-    """Move a stage back to its starting position without raising."""
-    try:
-        mmc.setXYPosition(stage, position[0], position[1])
-        mmc.waitForDevice(stage)
-    except Exception:
-        logger.exception("Could not return stage %r to %s", stage, position)
-
-
 _MAGNIFICATION_RE = re.compile(
     r"(?<![\w.])(?:X\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*X)(?!\w)",
     re.IGNORECASE,
@@ -260,30 +290,6 @@ def _objective_label(mmc: CMMCorePlus) -> str:
     raise ValueError(
         f"Could not determine the active objective from Objectives/Objective{detail}"
     )
-
-
-def _config_settings(data: object) -> list[tuple[str, str, str]]:
-    """Normalize common pymmcore Configuration/ConfigSetting interfaces."""
-    if hasattr(data, "size") and hasattr(data, "getSetting"):
-        entries = [data.getSetting(i) for i in range(int(data.size()))]  # type: ignore[attr-defined]
-    else:
-        try:
-            entries = list(data)  # type: ignore[arg-type]
-        except TypeError:
-            return []
-    result: list[tuple[str, str, str]] = []
-    for entry in entries:
-        values = []
-        for method, attr in (
-            ("getDeviceLabel", "deviceLabel"),
-            ("getPropertyName", "propertyName"),
-            ("getPropertyValue", "propertyValue"),
-        ):
-            getter = getattr(entry, method, None)
-            value = getter() if callable(getter) else getattr(entry, attr, "")
-            values.append(str(value))
-        result.append((values[0], values[1], values[2]))
-    return result
 
 
 def _objective_magnification(mmc: CMMCorePlus) -> float:
@@ -428,6 +434,143 @@ def _combined_sample_axes(
     return np.unique(x_values), np.unique(y_values), total - len(positions)
 
 
+@dataclass(frozen=True)
+class _ScanPlan:
+    """Positions visited by a map, worked out from where the stages are now."""
+
+    inner_name: str
+    inner_stage: str
+    inner_area: ScanArea
+    objective_label: str
+    magnification: float | None
+    inner_scale: float
+    sample_center: tuple[float, float]
+    inner_center: tuple[float, float]
+    spectro_center: tuple[float, float] | None
+    sample_x: np.ndarray
+    sample_y: np.ndarray
+    inner_x: np.ndarray
+    inner_y: np.ndarray
+
+    def position(
+        self, sample: tuple[float, float], inner: tuple[float, float]
+    ) -> tuple[float, float]:
+        """Return the sample-plane position for a sample and an inner position."""
+        (sx, sy), (ix, iy), (cx, cy) = sample, inner, self.inner_center
+        return (sx + (ix - cx) / self.inner_scale, sy + (iy - cy) / self.inner_scale)
+
+    def corners(self) -> list[tuple[float, float]]:
+        """Return the sample-plane positions of the corners of the map."""
+        return [
+            self.position(
+                (float(self.sample_x[ix]), float(self.sample_y[iy])),
+                (float(self.inner_x[ix]), float(self.inner_y[iy])),
+            )
+            for ix in (0, -1)
+            for iy in (0, -1)
+        ]
+
+
+def _plan_scan(mmc: CMMCorePlus, cfg: PLMapConfig) -> _ScanPlan:
+    """Work out the positions visited by a map around the current stage positions."""
+    inner_name, inner_stage, inner_area = cfg.inner_scan()
+    piezo_mode = cfg.uses_piezo
+    if cfg.moves_sample and cfg.sample_stage == inner_stage:
+        raise ValueError(
+            f"Sample and {inner_name.capitalize()} must be different XY stages"
+        )
+    magnification: float | None
+    if piezo_mode:
+        # The piezo moves the sample itself: offsets are used 1:1 and the
+        # objective is recorded only when it can be determined.
+        try:
+            objective_label = _objective_label(mmc)
+            magnification = _magnification_from_label(objective_label)
+        except ValueError:
+            objective_label, magnification = "", None
+        inner_scale = 1.0
+    else:
+        objective_label = _objective_label(mmc)
+        magnification = _magnification_from_label(objective_label)
+        inner_scale = magnification
+    if cfg.moves_sample:
+        sample_xy = mmc.getXYPosition(cfg.sample_stage)
+        sample_center = (float(sample_xy[0]), float(sample_xy[1]))
+    else:
+        # The sample stage stays put; its position is only recorded.
+        fixed_xy = (
+            _optional_xy(mmc, cfg.sample_stage)
+            if cfg.sample_stage != inner_stage
+            else None
+        )
+        sample_center = fixed_xy if fixed_xy is not None else (0.0, 0.0)
+    inner_xy = mmc.getXYPosition(inner_stage)
+    inner_center = (float(inner_xy[0]), float(inner_xy[1]))
+    spectro_center: tuple[float, float] | None = inner_center
+    if piezo_mode:
+        spectro_center = _optional_xy(mmc, cfg.spectro_stage)
+    if cfg.moves_sample:
+        sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
+    else:
+        sample_x = np.array([sample_center[0]])
+        sample_y = np.array([sample_center[1]])
+    inner_x, inner_y = scan_axes(inner_area, inner_center)
+    return _ScanPlan(
+        inner_name=inner_name,
+        inner_stage=inner_stage,
+        inner_area=inner_area,
+        objective_label=objective_label,
+        magnification=magnification,
+        inner_scale=inner_scale,
+        sample_center=sample_center,
+        inner_center=inner_center,
+        spectro_center=spectro_center,
+        sample_x=sample_x,
+        sample_y=sample_y,
+        inner_x=inner_x,
+        inner_y=inner_y,
+    )
+
+
+class _PiezoFocus:
+    """Keep the sample in focus during a map, with the piezo Z stage."""
+
+    def __init__(self, mmc: CMMCorePlus, stage: str, tilt: TiltResult) -> None:
+        self._mmc = mmc
+        self._stage = stage
+        self._tilt = tilt
+        self._last: float | None = None
+        self._start = float(mmc.getPosition(stage))
+
+    def check(self, corners: list[tuple[float, float]]) -> None:
+        """Raise ValueError if the focus is out of reach anywhere on the map."""
+        low, high = self._tilt.piezo_z_range_um
+        heights = [self._tilt.plane.z(x, y) for x, y in corners]
+        if min(heights) < low - 1e-6 or max(heights) > high + 1e-6:
+            raise ValueError(
+                f"The tilt correction needs piezo Z positions from {min(heights):.2f} "
+                f"to {max(heights):.2f} µm, outside its range of {low:g} to {high:g} "
+                "µm. Check the tilt again"
+            )
+
+    def move(self, position: tuple[float, float]) -> float:
+        """Focus at a sample-plane position. Return the piezo Z position."""
+        z = self._tilt.plane.z(*position)
+        if self._last is None or abs(z - self._last) > 1e-3:
+            move_z(self._mmc, self._stage, z, stepper=False)
+            self._last = z
+        return z
+
+    def restore(self) -> None:
+        """Return the piezo to its starting position without raising."""
+        if self._last is None:
+            return
+        try:
+            move_z(self._mmc, self._stage, self._start, stepper=False)
+        except Exception:
+            logger.exception("Could not return stage %r", self._stage)
+
+
 class _PLMapWorker(QThread):
     """Acquire a two-stage PL scan and write its sample-plane map."""
 
@@ -450,55 +593,21 @@ class _PLMapWorker(QThread):
         current_status = "complete"
         error: str | None = None
         # Stages to move back to their starting position once the run ends.
-        start_positions: dict[str, tuple[float, float]] = {}
+        start_positions: dict[StageMover, tuple[float, float]] = {}
+        focus: _PiezoFocus | None = None
         try:
             cfg = self._config
-            inner_name, inner_stage, inner_area = cfg.inner_scan()
             piezo_mode = cfg.uses_piezo
-            if cfg.moves_sample and cfg.sample_stage == inner_stage:
-                raise ValueError(
-                    f"Sample and {inner_name.capitalize()} must be different XY stages"
-                )
-            magnification: float | None
-            if piezo_mode:
-                # The piezo moves the sample itself: offsets are used 1:1 and the
-                # objective is recorded only when it can be determined.
-                try:
-                    objective_label = _objective_label(self._mmc)
-                    magnification = _magnification_from_label(objective_label)
-                except ValueError:
-                    objective_label, magnification = "", None
-                inner_scale = 1.0
-            else:
-                objective_label = _objective_label(self._mmc)
-                magnification = _magnification_from_label(objective_label)
-                inner_scale = magnification
+            plan = _plan_scan(self._mmc, cfg)
+            inner_name, inner_stage = plan.inner_name, plan.inner_stage
+            inner_area, inner_scale = plan.inner_area, plan.inner_scale
+            sample_center, inner_center = plan.sample_center, plan.inner_center
+            sample_x, sample_y = plan.sample_x, plan.sample_y
+            inner_x, inner_y = plan.inner_x, plan.inner_y
             excitation_properties, excitation_power = _excitation_properties(
                 self._mmc, cfg.excitation_device
             )
             integrated_scans = max(1, int(cfg.integrated_scans))
-            if cfg.moves_sample:
-                sample_xy = self._mmc.getXYPosition(cfg.sample_stage)
-                sample_center = (float(sample_xy[0]), float(sample_xy[1]))
-            else:
-                # The sample stage stays put; its position is only recorded.
-                fixed_xy = (
-                    _optional_xy(self._mmc, cfg.sample_stage)
-                    if cfg.sample_stage != inner_stage
-                    else None
-                )
-                sample_center = fixed_xy if fixed_xy is not None else (0.0, 0.0)
-            inner_xy = self._mmc.getXYPosition(inner_stage)
-            inner_center = (float(inner_xy[0]), float(inner_xy[1]))
-            spectro_center: tuple[float, float] | None = inner_center
-            if piezo_mode:
-                spectro_center = _optional_xy(self._mmc, cfg.spectro_stage)
-            if cfg.moves_sample:
-                sample_x, sample_y = scan_axes(cfg.sample_area, sample_center)
-            else:
-                sample_x = np.array([sample_center[0]])
-                sample_y = np.array([sample_center[1]])
-            inner_x, inner_y = scan_axes(inner_area, inner_center)
             output_x, output_y, duplicates = _combined_sample_axes(
                 sample_x,
                 sample_y,
@@ -531,6 +640,9 @@ class _PLMapWorker(QThread):
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
             wavelengths = _wavelength_axis(pixel_width)
+            if cfg.tilt is not None:
+                focus = _PiezoFocus(self._mmc, cfg.piezo_z_stage, cfg.tilt)
+                focus.check(plan.corners())
             metadata = {
                 "sample_name": cfg.sample_name,
                 "note": cfg.note,
@@ -541,18 +653,22 @@ class _PLMapWorker(QThread):
                 "excitation_device_properties": excitation_properties,
                 "exposure_ms": cfg.exposure_ms,
                 "integrated_scans": integrated_scans,
-                "objective_label": objective_label,
-                "objective_magnification": magnification,
+                "objective_label": plan.objective_label,
+                "objective_magnification": plan.magnification,
                 "sample_stage": cfg.sample_stage,
                 "sample_stage_moved": cfg.moves_sample,
                 "spectro_stage": cfg.spectro_stage,
                 "sample_center_um": sample_center,
-                "spectro_center_um": spectro_center,
+                "spectro_center_um": plan.spectro_center,
                 "spectro_grid_shape": spectro_shape,
                 "map_mode": cfg.mode,
                 "inner_stage": inner_stage,
                 "inner_center_um": inner_center,
                 "inner_offset_scale": inner_scale,
+                "sample_take_up_um": cfg.sample_area.take_up_um,
+                "inner_take_up_um": inner_area.take_up_um,
+                "piezo_z_stage": cfg.piezo_z_stage if cfg.tilt else "",
+                "tilt_correction": cfg.tilt.metadata() if cfg.tilt else None,
                 "wavelength_calibration_file": str(
                     _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
                 ),
@@ -576,25 +692,50 @@ class _PLMapWorker(QThread):
                 np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
             )
             done = 0
+            sample_mover = StageMover(
+                self._mmc,
+                cfg.sample_stage,
+                take_up_um=cfg.sample_area.take_up_um,
+                approach=cfg.sample_area.approach,
+            )
+            inner_mover = StageMover(
+                self._mmc,
+                inner_stage,
+                take_up_um=inner_area.take_up_um,
+                approach=inner_area.approach,
+                stepper=not piezo_mode,
+            )
             for sy, sx, sample_px, sample_py in _scan_order(
-                sample_x, sample_y, cfg.sample_area.anchor
+                sample_x,
+                sample_y,
+                cfg.sample_area.anchor,
+                one_way=cfg.sample_area.take_up_um > 0,
             ):
                 if self._cancel.is_set():
                     current_status = "canceled"
                     break
                 if cfg.moves_sample:
-                    start_positions[cfg.sample_stage] = sample_center
-                    self._mmc.setXYPosition(cfg.sample_stage, sample_px, sample_py)
-                    self._mmc.waitForDevice(cfg.sample_stage)
+                    start_positions[sample_mover] = sample_center
+                    sample_mover.move(sample_px, sample_py)
                 for py, px, inner_px, inner_py in _scan_order(
-                    inner_x, inner_y, inner_area.anchor
+                    inner_x,
+                    inner_y,
+                    inner_area.anchor,
+                    one_way=inner_area.take_up_um > 0,
                 ):
                     if self._cancel.is_set():
                         current_status = "canceled"
                         break
-                    start_positions[inner_stage] = inner_center
-                    self._mmc.setXYPosition(inner_stage, inner_px, inner_py)
-                    self._mmc.waitForDevice(inner_stage)
+                    start_positions[inner_mover] = inner_center
+                    inner_mover.move(inner_px, inner_py)
+                    position_metadata: dict[str, object] = {
+                        "sample_position_um": (sample_px, sample_py),
+                        f"{inner_name}_position_um": (inner_px, inner_py),
+                    }
+                    if focus is not None:
+                        position_metadata["piezo_z_um"] = focus.move(
+                            plan.position((sample_px, sample_py), (inner_px, inner_py))
+                        )
                     spectrum_sum = _acquire_spectrum(self._mmc, integrated_scans)
                     event = MDAEvent(
                         index={
@@ -605,8 +746,7 @@ class _PLMapWorker(QThread):
                         },
                         exposure=cfg.exposure_ms,
                         metadata={
-                            "sample_position_um": (sample_px, sample_py),
-                            f"{inner_name}_position_um": (inner_px, inner_py),
+                            **position_metadata,
                             "excitation_device": cfg.excitation_device,
                             "integrated_scans": integrated_scans,
                         },
@@ -629,8 +769,10 @@ class _PLMapWorker(QThread):
             error = str(exc)
             self.failed.emit(error)
         finally:
-            for stage, position in start_positions.items():
-                _return_stage(self._mmc, stage, position)
+            for mover, position in start_positions.items():
+                mover.return_to(position)
+            if focus is not None:
+                focus.restore()
             if writer is not None:
                 writer.close(current_status, error)
             self.statusChanged.emit(current_status)
@@ -665,7 +807,7 @@ class _PLBackgroundWorker(QThread):
         error: str | None = None
         cfg = self._config
         spectro_center: tuple[float, float] | None = None
-        stage_moved = False
+        mover: StageMover | None = None
         dark: _DarkExcitation | None = None
         try:
             excitation_properties, excitation_power = _excitation_properties(
@@ -689,8 +831,14 @@ class _PLBackgroundWorker(QThread):
                 spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
                 spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
                 spectro_shape = (len(spectro_y), len(spectro_x))
+                # Same moves as in a map, for the same positions
                 points = list(
-                    _scan_order(spectro_x, spectro_y, cfg.spectro_area.anchor)
+                    _scan_order(
+                        spectro_x,
+                        spectro_y,
+                        cfg.spectro_area.anchor,
+                        one_way=cfg.spectro_area.take_up_um > 0,
+                    )
                 )
             total = len(points)
             self._mmc.setExposure(cfg.exposure_ms)
@@ -736,9 +884,14 @@ class _PLBackgroundWorker(QThread):
                     current_status = "canceled"
                     break
                 if not piezo_mode:
-                    stage_moved = True
-                    self._mmc.setXYPosition(cfg.spectro_stage, spectro_px, spectro_py)
-                    self._mmc.waitForDevice(cfg.spectro_stage)
+                    if mover is None:
+                        mover = StageMover(
+                            self._mmc,
+                            cfg.spectro_stage,
+                            take_up_um=cfg.spectro_area.take_up_um,
+                            approach=cfg.spectro_area.approach,
+                        )
+                    mover.move(spectro_px, spectro_py)
                 writer.write(
                     _acquire_spectrum(self._mmc, integrated_scans),
                     spectro_index=(py, px),
@@ -751,8 +904,8 @@ class _PLBackgroundWorker(QThread):
             error = str(exc)
             self.failed.emit(error)
         finally:
-            if stage_moved and spectro_center is not None:
-                _return_stage(self._mmc, cfg.spectro_stage, spectro_center)
+            if mover is not None and spectro_center is not None:
+                mover.return_to(spectro_center)
             if dark is not None and (restore_errors := dark.restore()):
                 message = "; ".join(restore_errors)
                 error = f"{error}; {message}" if error else message
@@ -761,6 +914,96 @@ class _PLBackgroundWorker(QThread):
             if writer is not None:
                 writer.close(current_status, error)
             self.statusChanged.emit(current_status)
+
+
+class _PLTiltCheckWorker(QThread):
+    """Measure the tilt of the sample over the scan area of a map."""
+
+    progressChanged = Signal(int, int)
+    statusChanged = Signal(str)
+    failed = Signal(str)
+    checked = Signal(object)
+    """Emitted with the `TiltResult` if the check succeeds."""
+
+    def __init__(
+        self,
+        mmc: CMMCorePlus,
+        config: PLMapConfig,
+        *,
+        pattern: str,
+        sweep_step_um: float,
+        z_range_fallback: tuple[float, float],
+    ) -> None:
+        super().__init__()
+        self._mmc = mmc
+        self._config = config
+        self._pattern = pattern
+        self._sweep_step = sweep_step_um
+        self._z_range_fallback = z_range_fallback
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        mmc, cfg = self._mmc, self._config
+        status = "complete"
+        result: TiltResult | None = None
+        center: tuple[float, float] | None = None
+        mover = StageMover(
+            mmc,
+            cfg.sample_stage,
+            take_up_um=cfg.sample_area.take_up_um,
+            approach=cfg.sample_area.approach,
+        )
+        try:
+            plan = _plan_scan(mmc, cfg)
+            low, high, _ = piezo_z_range(mmc, cfg.piezo_z_stage, self._z_range_fallback)
+            mmc.setExposure(cfg.exposure_ms)
+            check = TiltCheck(
+                TiltStages(
+                    move_xy=mover.move,
+                    get_piezo_z=lambda: float(mmc.getPosition(cfg.piezo_z_stage)),
+                    move_piezo_z=lambda z: move_z(
+                        mmc, cfg.piezo_z_stage, z, stepper=False
+                    ),
+                    get_focus_z=lambda: float(mmc.getPosition(cfg.focus_z_stage)),
+                    move_focus_z=lambda z: move_z(
+                        mmc, cfg.focus_z_stage, z, stepper=True
+                    ),
+                    measure=lambda: float(
+                        _acquire_spectrum(mmc, cfg.integrated_scans).sum()
+                    ),
+                ),
+                points=check_points(plan.sample_x, plan.sample_y, self._pattern),
+                corners=plan.corners(),
+                center=plan.sample_center,
+                z_range=(low, high),
+                sweep_step_um=self._sweep_step,
+                focus_sign=focus_direction(mmc, cfg.piezo_z_stage, cfg.focus_z_stage),
+                progress=self.progressChanged.emit,
+                canceled=self._cancel.is_set,
+            )
+            center = plan.sample_center
+            result = check.run()
+        except TiltCheckCanceled:
+            status = "canceled"
+        except Exception as exc:
+            status = "error"
+            self.failed.emit(str(exc))
+        finally:
+            if center is not None:
+                try:
+                    mover.move(*center)
+                except Exception as exc:
+                    # A map must not start around the wrong position.
+                    logger.exception("Could not return the sample stage")
+                    if status != "error":
+                        status = "error"
+                        self.failed.emit(str(exc))
+            if result is not None and status == "complete":
+                self.checked.emit(result)
+            self.statusChanged.emit(status)
 
 
 PARAMETERS_FORMAT = "pymmcore-gui/pl-map-parameters"
@@ -777,6 +1020,12 @@ def _positive_number(value: object, where: str) -> float:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{where} must be greater than zero, not {value!r}")
     return float(value)
+
+
+def _nonnegative_number(value: object, where: str) -> float:
+    if isinstance(value, int | float) and not isinstance(value, bool) and value == 0:
+        return 0.0
+    return _positive_number(value, where)
 
 
 def _text(value: object, where: str) -> str:
@@ -814,12 +1063,15 @@ def parse_parameters(data: object) -> dict[str, Any]:
         scan = data[key]
         if not isinstance(scan, dict):
             raise ValueError(f"{key} must be a JSON object")
+        # "stage" (from older versions) is ignored: the config file sets the stages
         parsed: dict[str, Any] = {}
-        if "stage" in scan:
-            parsed["stage"] = _text(scan["stage"], f"{key}.stage")
         for name in ("width_um", "height_um", "step_um"):
             if name in scan:
                 parsed[name] = _positive_number(scan[name], f"{key}.{name}")
+        if "take_up_um" in scan:
+            parsed["take_up_um"] = _nonnegative_number(
+                scan["take_up_um"], f"{key}.take_up_um"
+            )
         if "anchor" in scan:
             if scan["anchor"] not in _ANCHORS:
                 raise ValueError(f"{key}.anchor must be one of {list(_ANCHORS)}")
@@ -832,6 +1084,14 @@ def parse_parameters(data: object) -> dict[str, Any]:
         if isinstance(scans, bool) or not isinstance(scans, int) or scans < 1:
             raise ValueError(f"integrated_scans must be an integer >= 1, not {scans!r}")
         result["integrated_scans"] = scans
+    if "tilt_correction" in data:
+        if not isinstance(data["tilt_correction"], bool):
+            raise ValueError("tilt_correction must be true or false")
+        result["tilt_correction"] = data["tilt_correction"]
+    if "focus_sweep_step_um" in data:
+        result["focus_sweep_step_um"] = _positive_number(
+            data["focus_sweep_step_um"], "focus_sweep_step_um"
+        )
     for key in _TEXT_KEYS:
         if key in data:
             result[key] = _text(data[key], key)
@@ -867,9 +1127,11 @@ class _StageScanGroup(QGroupBox):
         width_um: float = 10.0,
         height_um: float = 10.0,
         step_um: float = 1.0,
+        take_up_um: float | None = None,
     ) -> None:
         super().__init__(title, parent)
-        self.stage = QComboBox(self)
+        self.stage = QLabel(self)
+        self.stage_name = ""
         self.width = self._spin(width_um)
         self.height = self._spin(height_um)
         self.step = self._spin(step_um)
@@ -888,41 +1150,42 @@ class _StageScanGroup(QGroupBox):
         layout.addRow("Width (µm)", self.width)
         layout.addRow("Height (µm)", self.height)
         layout.addRow("Step (µm)", self.step)
+        # Backlash take-up, for stepper stages only
+        self.take_up: QDoubleSpinBox | None = None
+        if take_up_um is not None:
+            self.take_up = QDoubleSpinBox(self)
+            self.take_up.setRange(0.0, 1000.0)
+            self.take_up.setDecimals(1)
+            self.take_up.setValue(take_up_um)
+            self.take_up.setSpecialValueText("Off")
+            self.take_up.setToolTip(
+                "The stage goes this far past a position whenever it would change "
+                "direction, so that it always arrives from the same side and "
+                "backlash does not shift rows against each other.\nRows are then "
+                "all scanned in the same direction. Use more than the backlash of "
+                "the stage. 0 turns this off."
+            )
+            self._spins["take_up_um"] = self.take_up
+            layout.addRow("Backlash take-up (µm)", self.take_up)
         layout.addRow("Position anchor", self.anchor)
-        # Stage to select once it is loaded (kept across config reloads).
-        self.preferred_stage = ""
-        self.stage.activated.connect(self._on_stage_chosen)
         for spin in self._spins.values():
             spin.valueChanged.connect(self.changed)
         self.anchor.currentIndexChanged.connect(self.changed)
 
-    def _on_stage_chosen(self, *_: object) -> None:
-        self.preferred_stage = self.stage.currentText()
-        self.changed.emit()
-
-    def select_stage(self, stages: Sequence[str]) -> None:
-        """Fill the stage list, keeping the preferred or the current stage."""
-        previous = self.stage.currentText()
-        self.stage.clear()
-        self.stage.addItems(list(stages))
-        for name in (self.preferred_stage, previous):
-            if name and name in stages:
-                self.stage.setCurrentText(name)
-                break
+    def set_stage(self, name: str, problem: str = "") -> None:
+        """Show the stage in use, or why there is none."""
+        self.stage_name = name
+        self.stage.setText(name or "Not set")
+        self.stage.setToolTip(problem)
 
     def parameters(self) -> dict[str, Any]:
         return {
-            "stage": self.stage.currentText() or self.preferred_stage,
             **{key: spin.value() for key, spin in self._spins.items()},
             "anchor": self.anchor.currentText(),
         }
 
     def set_parameters(self, parameters: Mapping[str, Any]) -> None:
         """Apply parameters validated by `parse_parameters`; missing keys are kept."""
-        if stage := parameters.get("stage"):
-            self.preferred_stage = stage
-            if self.stage.findText(stage) >= 0:
-                self.stage.setCurrentText(stage)
         for key, spin in self._spins.items():
             if key in parameters:
                 spin.setValue(parameters[key])
@@ -945,7 +1208,50 @@ class _StageScanGroup(QGroupBox):
             self.height.value(),
             self.step.value(),
             self.anchor.currentText(),  # type: ignore[arg-type]
+            take_up_um=0.0 if self.take_up is None else self.take_up.value(),
         )
+
+
+class _TiltGroup(QGroupBox):
+    """Settings and result of the tilt correction."""
+
+    changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Tilt correction", parent)
+        self.enabled = QCheckBox("Correct sample tilt during mapping", self)
+        self.enabled.setToolTip(
+            "Keep the sample in focus with the piezo Z stage. The tilt is checked "
+            "before the map if that was not done yet for this scan area."
+        )
+        self.sweep_step = QDoubleSpinBox(self)
+        self.sweep_step.setRange(0.001, 1000.0)
+        self.sweep_step.setDecimals(3)
+        self.sweep_step.setValue(1.0)
+        self.sweep_step.setToolTip(
+            "Step of the piezo Z sweeps that look for the highest signal. Use no "
+            "more than the depth of focus."
+        )
+        self.stages = QLabel(self)
+        self.pattern = QLabel(self)
+        self.pattern.setToolTip("Can be changed in the Settings")
+        self.z_range = QLabel(self)
+        self.check_button = QPushButton("Check tilt", self)
+        self.result = QLabel("Not checked", self)
+        for label in (self.stages, self.result):
+            label.setWordWrap(True)
+        layout = QFormLayout(self)
+        layout.addRow(self.enabled)
+        layout.addRow("Focus sweep step (µm)", self.sweep_step)
+        layout.addRow("Z stages", self.stages)
+        layout.addRow("Piezo Z range", self.z_range)
+        layout.addRow("Leveling points", self.pattern)
+        layout.addRow(self.check_button, self.result)
+        self.enabled.toggled.connect(self.changed)
+        self.sweep_step.valueChanged.connect(self.changed)
+
+
+_Worker = _PLMapWorker | _PLBackgroundWorker | _PLTiltCheckWorker
 
 
 class PLMappingWidget(QWidget):
@@ -959,7 +1265,12 @@ class PLMappingWidget(QWidget):
     ) -> None:
         super().__init__(parent)
         self._mmc = mmcore or CMMCorePlus.instance()
-        self._worker: _PLMapWorker | _PLBackgroundWorker | None = None
+        self._worker: _Worker | None = None
+        # Last tilt check and what it was made for (see `_tilt_key`).
+        self._tilt: tuple[tuple[object, ...], TiltResult] | None = None
+        self._tilt_key_pending: tuple[object, ...] = ()
+        # Map to start once the running tilt check is complete.
+        self._map_after_check: PLMapConfig | None = None
         self._task = "Mapping"
         self._warning = ""
         self.mode = QComboBox(self)
@@ -973,11 +1284,12 @@ class PLMappingWidget(QWidget):
             "Piezo only: a single piezo XY grid; the Sample and Spectro stages "
             "stay still."
         )
-        self.sample_group = _StageScanGroup("Sample scan", self)
-        self.spectro_group = _StageScanGroup("Spectro scan", self)
+        self.sample_group = _StageScanGroup("Sample scan", self, take_up_um=20.0)
+        self.spectro_group = _StageScanGroup("Spectro scan", self, take_up_um=20.0)
         self.piezo_group = _StageScanGroup(
             "Piezo scan", self, width_um=1.0, height_um=1.0, step_um=0.1
         )
+        self.tilt_group = _TiltGroup(self)
         self.excitation = QComboBox(self)
         self.sample_name = QLineEdit(self)
         self.sample_name.setPlaceholderText("P2137")
@@ -1013,6 +1325,7 @@ class PLMappingWidget(QWidget):
         )
         self.progress = QProgressBar(self)
         self.status = QLabel("Ready", self)
+        self.status.setWordWrap(True)
 
         output_row = QHBoxLayout()
         output_row.addWidget(self.path)
@@ -1039,6 +1352,7 @@ class PLMappingWidget(QWidget):
         layout.addWidget(self.sample_group)
         layout.addWidget(self.spectro_group)
         layout.addWidget(self.piezo_group)
+        layout.addWidget(self.tilt_group)
         layout.addLayout(form)
         layout.addLayout(buttons)
         layout.addWidget(self.progress)
@@ -1047,6 +1361,7 @@ class PLMappingWidget(QWidget):
         self.browse_button.clicked.connect(self._choose_path)
         self.start_button.clicked.connect(self.start_mapping)
         self.background_button.clicked.connect(self.get_background)
+        self.tilt_group.check_button.clicked.connect(lambda: self.check_tilt())
         self.cancel_button.clicked.connect(self.cancel_mapping)
         self.import_button.clicked.connect(lambda: self.import_parameters())
         self.export_button.clicked.connect(lambda: self.export_parameters())
@@ -1056,6 +1371,10 @@ class PLMappingWidget(QWidget):
         self._preferred_excitation = ""
         self.excitation.activated.connect(self._on_excitation_chosen)
         self._mmc.events.systemConfigurationLoaded.connect(self.refresh_devices)
+        self._mmc.events.configDefined.connect(self._on_config_changed)
+        self._mmc.events.configDeleted.connect(self._on_config_changed)
+        self._mmc.events.configGroupDeleted.connect(self._on_config_changed)
+        settings_events().changed.connect(self._on_settings_changed)
         self.refresh_devices()
 
         # Parameters persist between sessions: the settings are updated on every
@@ -1070,7 +1389,12 @@ class PLMappingWidget(QWidget):
         finally:
             self._restoring = False
         self.mode.currentIndexChanged.connect(self._remember_parameters)
-        for group in (self.sample_group, self.spectro_group, self.piezo_group):
+        for group in (
+            self.sample_group,
+            self.spectro_group,
+            self.piezo_group,
+            self.tilt_group,
+        ):
             group.changed.connect(self._remember_parameters)
         self.exposure.valueChanged.connect(self._remember_parameters)
         self.integrated_scans.valueChanged.connect(self._remember_parameters)
@@ -1079,11 +1403,9 @@ class PLMappingWidget(QWidget):
         self.path.textChanged.connect(self._remember_parameters)
 
     def refresh_devices(self, *_: object) -> None:
-        """Refresh stage and excitation choices after hardware config changes."""
-        stages = list(self._mmc.getLoadedDevicesOfType(DeviceType.XYStage))
+        """Refresh stages and excitation choices after hardware config changes."""
+        self.refresh_stages()
         devices = list(self._mmc.getLoadedDevices())
-        for group in (self.sample_group, self.spectro_group, self.piezo_group):
-            group.select_stage(stages)
         previous_excitation = self.excitation.currentText()
         self.excitation.clear()
         excitations = [
@@ -1094,6 +1416,64 @@ class PLMappingWidget(QWidget):
             if name and name in excitations:
                 self.excitation.setCurrentText(name)
                 break
+
+    def refresh_stages(self) -> None:
+        """Read which stages to use from the config file and show them."""
+        stages = read_pl_stages(self._mmc)
+        for group, role in (
+            (self.sample_group, "sample_xy"),
+            (self.spectro_group, "spectro_xy"),
+            (self.piezo_group, "piezo_xy"),
+        ):
+            group.set_stage(getattr(stages, role), stages.problems.get(role, ""))
+        tilt = self.tilt_group
+        text = (
+            f"Piezo Z: {stages.piezo_z or 'not set'}, "
+            f"Focus Z: {stages.focus_z or 'not set'}"
+        )
+        notes = [
+            stages.problems[role]
+            for role in ("piezo_z", "focus_z")
+            if role in stages.problems
+        ]
+        # A tilt check may move Focus Z towards the sample.
+        if (
+            stages.focus_z
+            and isinstance(self._mmc, GuardedCore)
+            and self._mmc.protected_z_stage() != stages.focus_z
+        ):
+            text += " (not protected)"
+            notes.append(
+                f"Moves of {stages.focus_z} towards the sample are not checked. "
+                'Select it as "Z stage to protect" in the Settings.'
+            )
+        tilt.stages.setText(text)
+        tilt.stages.setToolTip("\n".join(notes))
+        tilt.pattern.setText(TILT_PATTERNS[Settings.instance().pl_map_tilt_pattern])
+        if stages.piezo_z:
+            try:
+                low, high, source = piezo_z_range(
+                    self._mmc, stages.piezo_z, self._z_range_fallback()
+                )
+                tilt.z_range.setText(f"{low:g} to {high:g} µm ({source})")
+            except ValueError as exc:
+                tilt.z_range.setText(str(exc))
+        else:
+            tilt.z_range.setText("")
+
+    @staticmethod
+    def _z_range_fallback() -> tuple[float, float]:
+        settings = Settings.instance()
+        return (settings.pl_map_piezo_z_min_um, settings.pl_map_piezo_z_max_um)
+
+    def _on_config_changed(self, group: str, *_: object) -> None:
+        if group == PL_STAGES_GROUP:
+            self.refresh_stages()
+
+    def _on_settings_changed(self, names: frozenset[str]) -> None:
+        prefixes = ("pl_map_tilt", "pl_map_piezo", "protected_z_stage")
+        if any(name.startswith(prefixes) for name in names):
+            self.refresh_stages()
 
     def _on_excitation_chosen(self, *_: object) -> None:
         self._preferred_excitation = self.excitation.currentText()
@@ -1110,6 +1490,8 @@ class PLMappingWidget(QWidget):
             "sample_scan": self.sample_group.parameters(),
             "spectro_scan": self.spectro_group.parameters(),
             "piezo_scan": self.piezo_group.parameters(),
+            "tilt_correction": self.tilt_group.enabled.isChecked(),
+            "focus_sweep_step_um": self.tilt_group.sweep_step.value(),
             "exposure_ms": self.exposure.value(),
             "integrated_scans": self.integrated_scans.value(),
             "excitation_device": (
@@ -1123,8 +1505,8 @@ class PLMappingWidget(QWidget):
     def set_parameters(self, parameters: Mapping[str, Any]) -> None:
         """Validate and apply parameters; keys that are missing are left as they are.
 
-        Raise ValueError (and change nothing) if any value is invalid.  Stages and
-        the excitation device that are not loaded yet are selected once they are.
+        Raise ValueError (and change nothing) if any value is invalid.  An excitation
+        device that is not loaded yet is selected once it is.
         """
         params = parse_parameters(dict(parameters))
         if "mode" in params:
@@ -1136,6 +1518,10 @@ class PLMappingWidget(QWidget):
         ):
             if key in params:
                 group.set_parameters(params[key])
+        if "tilt_correction" in params:
+            self.tilt_group.enabled.setChecked(params["tilt_correction"])
+        if "focus_sweep_step_um" in params:
+            self.tilt_group.sweep_step.setValue(params["focus_sweep_step_um"])
         if "exposure_ms" in params:
             self.exposure.setValue(params["exposure_ms"])
         if "integrated_scans" in params:
@@ -1237,6 +1623,8 @@ class PLMappingWidget(QWidget):
         self.sample_group.setVisible(mode != "piezo_only")
         self.spectro_group.setVisible(not piezo)
         self.piezo_group.setVisible(piezo)
+        # A single piezo scan is too small for the tilt to matter.
+        self.tilt_group.setVisible(mode != "piezo_only")
         self.background_button.setToolTip(
             "Take one background spectrum at the current Spectro position with "
             "the excitation switched off (background number 0)"
@@ -1252,27 +1640,29 @@ class PLMappingWidget(QWidget):
         if path:
             self.path.setText(path)
 
-    def _configuration(self) -> PLMapConfig:
+    def _configuration(self, *, acquire: bool = True) -> PLMapConfig:
+        """Return the current settings. Raise ValueError if they are not complete.
+
+        If not `acquire`, what is needed only to save spectra may be missing.
+        """
         mode = self.current_mode()
-        inner_group = self.spectro_group if mode == "spectro" else self.piezo_group
-        if mode != "piezo_only" and not self.sample_group.stage.currentText():
-            raise ValueError("Select a sample XY stage")
-        if not inner_group.stage.currentText():
-            raise ValueError(
-                "Select a piezo XY stage"
-                if mode != "spectro"
-                else "Load both XY stages before starting a map"
-            )
-        if not self.excitation.currentText():
+        stages = read_pl_stages(self._mmc)
+        if mode == "spectro":
+            stages.require("sample_xy", "spectro_xy")
+        elif mode == "piezo":
+            stages.require("sample_xy", "piezo_xy")
+        else:
+            stages.require("piezo_xy")
+        if acquire and not self.excitation.currentText():
             raise ValueError("Select an excitation device")
         output = self.path.text().strip()
-        if not output:
+        if acquire and not output:
             raise ValueError("Choose an HDF5 output file")
         if Path(output).suffix.casefold() != ".h5":
             output += ".h5"
-        return PLMapConfig(
-            sample_stage=self.sample_group.stage.currentText(),
-            spectro_stage=self.spectro_group.stage.currentText(),
+        config = PLMapConfig(
+            sample_stage=stages.sample_xy,
+            spectro_stage=stages.spectro_xy,
             sample_area=self.sample_group.scan_area(),
             spectro_area=self.spectro_group.scan_area(),
             exposure_ms=self.exposure.value(),
@@ -1282,20 +1672,93 @@ class PLMappingWidget(QWidget):
             integrated_scans=self.integrated_scans.value(),
             note=self.note.toPlainText().strip(),
             mode=mode,
-            piezo_stage=self.piezo_group.stage.currentText(),
+            piezo_stage=stages.piezo_xy,
             piezo_area=self.piezo_group.scan_area(),
+            piezo_z_stage=stages.piezo_z,
+            focus_z_stage=stages.focus_z,
+        )
+        if config.moves_sample and config.sample_stage == config.inner_scan()[1]:
+            raise ValueError("Choose two different XY stages")
+        return config
+
+    def _uses_tilt(self) -> bool:
+        return (
+            self.tilt_group.enabled.isChecked() and self.current_mode() != "piezo_only"
         )
 
     def start_mapping(self) -> None:
         """Validate settings and begin a background acquisition."""
         try:
             config = self._configuration()
-            if config.moves_sample and config.sample_stage == config.inner_scan()[1]:
-                raise ValueError("Choose two different XY stages")
+            if self._uses_tilt():
+                tilt = self._valid_tilt(config)
+                if tilt is None:
+                    self._start_tilt_check(config)
+                    self._map_after_check = config
+                    return
+                config = replace(config, tilt=tilt)
         except (ValueError, FileExistsError) as exc:
             self.status.setText(str(exc))
             return
+        self._start_map(config)
+
+    def _start_map(self, config: PLMapConfig) -> None:
         self._start_worker(_PLMapWorker(self._mmc, config), config, "Mapping")
+
+    def check_tilt(self) -> None:
+        """Measure the tilt of the sample over the scan area."""
+        try:
+            self._start_tilt_check(self._configuration(acquire=False))
+        except ValueError as exc:
+            self.status.setText(str(exc))
+
+    def _start_tilt_check(self, config: PLMapConfig) -> None:
+        read_pl_stages(self._mmc).require("piezo_z", "focus_z")
+        if config.piezo_z_stage == config.focus_z_stage:
+            raise ValueError("Piezo Z and Focus Z must be different stages")
+        worker = _PLTiltCheckWorker(
+            self._mmc,
+            config,
+            pattern=Settings.instance().pl_map_tilt_pattern,
+            sweep_step_um=self.tilt_group.sweep_step.value(),
+            z_range_fallback=self._z_range_fallback(),
+        )
+        worker.checked.connect(self._on_tilt_checked)
+        self._map_after_check = None
+        self._tilt = None
+        self._tilt_key_pending = self._tilt_key(config)
+        self.refresh_stages()
+        self.tilt_group.result.setText("Checking…")
+        self._start_worker(worker, config, "Tilt check")
+
+    @staticmethod
+    def _tilt_key(config: PLMapConfig) -> tuple[object, ...]:
+        """Return the settings for which a tilt check is valid."""
+        return (
+            config.mode,
+            config.sample_stage,
+            config.piezo_z_stage,
+            config.focus_z_stage,
+            config.sample_area,
+            config.inner_scan()[2],
+            Settings.instance().pl_map_tilt_pattern,
+        )
+
+    def _valid_tilt(self, config: PLMapConfig) -> TiltResult | None:
+        """Return the last tilt check if it still applies, else None."""
+        if self._tilt is None or self._tilt[0] != self._tilt_key(config):
+            return None
+        result = self._tilt[1]
+        x, y = self._mmc.getXYPosition(config.sample_stage)
+        moved = max(abs(x - result.center_um[0]), abs(y - result.center_um[1]))
+        refocused = abs(self._mmc.getPosition(config.focus_z_stage) - result.focus_z_um)
+        if moved > POSITION_TOLERANCE_UM or refocused > STILL_UM:
+            return None
+        return result
+
+    def _on_tilt_checked(self, result: TiltResult) -> None:
+        self._tilt = (self._tilt_key_pending, result)
+        self.tilt_group.result.setText(result.describe())
 
     def get_background(self) -> None:
         """Acquire one background spectrum per Spectro stage position."""
@@ -1308,11 +1771,15 @@ class PLMappingWidget(QWidget):
 
     def _start_worker(
         self,
-        worker: _PLMapWorker | _PLBackgroundWorker,
+        worker: _Worker,
         config: PLMapConfig,
         task: str,
     ) -> None:
-        self.path.setText(str(config.output_path))
+        if self._worker is not None:
+            # It may still be in the last lines of its run method.
+            self._worker.wait()
+        if not isinstance(worker, _PLTiltCheckWorker):
+            self.path.setText(str(config.output_path))
         self.progress.setValue(0)
         worker.progressChanged.connect(self._on_progress)
         worker.failed.connect(self._on_failed)
@@ -1328,6 +1795,7 @@ class PLMappingWidget(QWidget):
 
     def cancel_mapping(self) -> None:
         """Request cancellation between stage positions."""
+        self._map_after_check = None
         if self._worker is not None:
             self._worker.cancel()
             self.status.setText("Canceling after the current spectrum")
@@ -1349,6 +1817,11 @@ class PLMappingWidget(QWidget):
             self.status.setText(f"{self._task} canceled{suffix}")
         elif status == "error" and not self.status.text().startswith("Error:"):
             self.status.setText(f"{self._task} failed")
+        if self._task == "Tilt check" and self._tilt is None:
+            self.tilt_group.result.setText("Not checked")
+        pending, self._map_after_check = self._map_after_check, None
+        if pending is not None and status == "complete" and self._tilt is not None:
+            self._start_map(replace(pending, tilt=self._tilt[1]))
 
     def _on_failed(self, message: str) -> None:
         self.status.setText(f"Error: {message}")
@@ -1359,7 +1832,12 @@ class PLMappingWidget(QWidget):
         self.import_button.setEnabled(not acquiring)
         self.cancel_button.setEnabled(acquiring)
         self.mode.setEnabled(not acquiring)
-        for group in (self.sample_group, self.spectro_group, self.piezo_group):
+        for group in (
+            self.sample_group,
+            self.spectro_group,
+            self.piezo_group,
+            self.tilt_group,
+        ):
             group.setEnabled(not acquiring)
         self.excitation.setEnabled(not acquiring)
         self.sample_name.setEnabled(not acquiring)
@@ -1371,6 +1849,7 @@ class PLMappingWidget(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._flush_parameters()
+        self._map_after_check = None
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait()

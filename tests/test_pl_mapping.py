@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import h5py
 import numpy as np
@@ -11,7 +12,9 @@ from useq import MDAEvent, MDASequence
 
 from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
+from pymmcore_gui._stage_guard import install_stage_guard
 from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
+from pymmcore_gui.widgets.CustomWidgets import _pl_mapping, _pl_stages
 from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     PLMapConfig,
     PLMappingWidget,
@@ -20,6 +23,7 @@ from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     _objective_magnification,
     _PLBackgroundWorker,
     _PLMapWorker,
+    _PLTiltCheckWorker,
     _scan_order,
     build_mda_sequence,
     parse_parameters,
@@ -27,10 +31,18 @@ from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     scan_axes,
     write_parameters_file,
 )
+from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
+    StageMover,
+    move_z,
+    read_pl_stages,
+)
+from pymmcore_gui.widgets.CustomWidgets._pl_tilt import TiltPlane, TiltResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from pymmcore_plus import CMMCorePlus
 
     from pymmcore_gui._settings import Settings
 
@@ -42,6 +54,12 @@ def calibration_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path.write_text("500\n501\n502\n[EndOfFile]\n")
     monkeypatch.setattr(_wavelength_calibration, "WAVELENGTH_CALIBRATION_FILE", path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def settle_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Don't wait between the position readings of a stage."""
+    monkeypatch.setattr(_pl_stages, "SETTLE_POLL_S", 0)
 
 
 def _config(path: Path, **kwargs: object) -> PLMapConfig:
@@ -171,9 +189,25 @@ class _FakeCore:
         self.properties = {"PowerSetpoint": "12.5", "Mode": "CW"}
         self.property_calls: list[tuple[str, str, str]] = []
         self.after_image: Callable[[], None] | None = None
+        self.xy: dict[str, tuple[float, float]] = {}
+        self.z: dict[str, float] = {}
+        self.z_moves: list[tuple[str, float]] = []
 
-    def getXYPosition(self, _device: str) -> tuple[float, float]:
-        return (0.0, 0.0)
+    def getXYPosition(self, device: str) -> tuple[float, float]:
+        return self.xy.get(device, (0.0, 0.0))
+
+    def getPosition(self, device: str) -> float:
+        return self.z.get(device, 0.0)
+
+    def setPosition(self, device: str, z: float) -> None:
+        self.z_moves.append((device, z))
+        self.z[device] = z
+
+    def getFocusDirection(self, _device: str) -> int:
+        return 0
+
+    def hasProperty(self, _device: str, _name: str) -> bool:
+        return False
 
     def setExposure(self, exposure: float) -> None:
         self.exposures.append(exposure)
@@ -201,6 +235,7 @@ class _FakeCore:
 
     def setXYPosition(self, device: str, x: float, y: float) -> None:
         self.moves.append((device, x, y))
+        self.xy[device] = (x, y)
 
     def waitForDevice(self, _device: str) -> None:
         pass
@@ -383,36 +418,100 @@ def test_duplicate_combined_positions_are_counted() -> None:
     assert duplicates == 16 - 9
 
 
-def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore, monkeypatch) -> None:
+def _define_stages(mmcore: CMMCorePlus) -> None:
+    """Load demo XY stages and assign all PL mapping roles."""
+    for name in ("Spectro", "Piezo"):
+        mmcore.loadDevice(name, "DemoCamera", "DXYStage")
+        mmcore.initializeDevice(name)
+    for role, prop, stage in (
+        ("Sample XY", "XYStage", "XY"),
+        ("Spectro XY", "XYStage", "Spectro"),
+        ("Piezo XY", "XYStage", "Piezo"),
+        ("Piezo Z", "Focus", "Z1"),
+        ("Focus Z", "Focus", "Z"),
+    ):
+        mmcore.defineConfig("PLMapStages", role, "Core", prop, stage)
+
+
+def test_stage_roles_from_config(mmcore: CMMCorePlus) -> None:
+    stages = read_pl_stages(mmcore)
+    assert stages.sample_xy == ""
+    with pytest.raises(ValueError, match="ConfigGroup,PLMapStages,Sample XY,Core,XY"):
+        stages.require("sample_xy")
+
+    _define_stages(mmcore)
+    stages = read_pl_stages(mmcore)
+    assert (stages.sample_xy, stages.spectro_xy) == ("XY", "Spectro")
+    assert (stages.piezo_xy, stages.piezo_z, stages.focus_z) == ("Piezo", "Z1", "Z")
+    assert not stages.problems
+    stages.require("sample_xy", "piezo_z")
+
+
+def test_stage_roles_of_unusable_stages(mmcore: CMMCorePlus) -> None:
+    mmcore.defineConfig("PLMapStages", "Sample XY", "Core", "XYStage", "Missing")
+    mmcore.defineConfig("PLMapStages", "Piezo XY", "Core", "XYStage", "Z")  # wrong type
+    # a property of the stage itself, and any capitalization, works as well
+    mmcore.defineConfig("PLMapStages", "piezo z", "Z1", "Position", "0")
+    stages = read_pl_stages(mmcore)
+    assert "'Missing', which is not an XY stage" in stages.problems["sample_xy"]
+    assert "'Z', which is not an XY stage" in stages.problems["piezo_xy"]
+    assert stages.piezo_z == "Z1"
+
+
+def test_stage_roles_from_config_file(mmcore: CMMCorePlus, tmp_path: Path) -> None:
+    config = tmp_path / "stages.cfg"
+    config.write_text(
+        "Property,Core,Initialize,0\n"
+        "Device,DHub,DemoCamera,DHub\n"
+        "Device,XY,DemoCamera,DXYStage\n"
+        "Device,PiezoZ,DemoCamera,DStage\n"
+        "Property,Core,Initialize,1\n"
+        "ConfigGroup,PLMapStages,Sample XY,Core,XYStage,XY\n"
+        "ConfigGroup,PLMapStages,Piezo Z,Core,Focus,PiezoZ\n"
+        # a stage that is missing must not keep the config from loading
+        "ConfigGroup,PLMapStages,Spectro XY,Core,XYStage,NotThere\n"
+    )
+    mmcore.loadSystemConfiguration(str(config))
+    stages = read_pl_stages(mmcore)
+    assert (stages.sample_xy, stages.piezo_z) == ("XY", "PiezoZ")
+    assert set(stages.problems) == {"spectro_xy", "piezo_xy", "focus_z"}
+
+
+def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore) -> None:
     widget = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(widget)
-    monkeypatch.setattr(
-        mmcore,
-        "getLoadedDevicesOfType",
-        lambda device_type: (
-            ["Sample", "Spectro"] if device_type == DeviceType.XYStage else []
-        ),
-    )
-    monkeypatch.setattr(mmcore, "getLoadedDevices", lambda: ["Excitation", "Camera"])
+    widget.path.setText("map")
+    assert widget.sample_group.stage.text() == "Not set"
+    assert "ConfigGroup,PLMapStages" in widget.sample_group.stage.toolTip()
+    widget.start_mapping()
+    assert widget._worker is None
+    assert "ConfigGroup,PLMapStages,Sample XY" in widget.status.text()
 
-    widget.refresh_devices()
-
-    assert [widget.sample_group.stage.itemText(i) for i in range(2)] == [
-        "Sample",
-        "Spectro",
-    ]
-    assert [widget.excitation.itemText(i) for i in range(2)] == [
-        "Excitation",
-        "Camera",
-    ]
+    # follows changes of the config group
+    _define_stages(mmcore)
+    assert widget.sample_group.stage.text() == "XY"
+    assert widget.spectro_group.stage.text() == "Spectro"
+    assert widget.sample_group.stage.toolTip() == ""
+    assert widget.excitation.findText("Camera") >= 0
+    assert widget.excitation.findText("Core") == -1
     assert widget.sample_name.placeholderText() == "P2137"
 
     widget.integrated_scans.setValue(5)
     widget.note.setPlainText("  test note  ")
-    widget.path.setText("map")
     config = widget._configuration()
+    assert (config.sample_stage, config.spectro_stage) == ("XY", "Spectro")
     assert config.integrated_scans == 5
     assert config.note == "test note"
+
+    # only what the mode needs is required
+    mmcore.deleteConfig("PLMapStages", "Spectro XY")
+    assert widget.spectro_group.stage.text() == "Not set"
+    with pytest.raises(ValueError, match="No Spectro XY stage"):
+        widget._configuration()
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
+    assert widget._configuration().piezo_stage == "Piezo"
+    mmcore.deleteConfigGroup("PLMapStages")
+    assert widget.piezo_group.stage.text() == "Not set"
 
 
 def test_wavelength_calibration_loader(tmp_path: Path, calibration_file: Path) -> None:
@@ -792,19 +891,11 @@ def test_piezo_background_is_single_spectrum_and_linked(tmp_path: Path) -> None:
         )
 
 
-def test_pl_mapping_widget_piezo_mode(qtbot, mmcore, monkeypatch) -> None:
+def test_pl_mapping_widget_piezo_mode(qtbot, mmcore) -> None:
     widget = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(widget)
     widget.show()
-    monkeypatch.setattr(
-        mmcore,
-        "getLoadedDevicesOfType",
-        lambda device_type: (
-            ["Sample", "Spectro", "Piezo"] if device_type == DeviceType.XYStage else []
-        ),
-    )
-    monkeypatch.setattr(mmcore, "getLoadedDevices", lambda: ["Excitation"])
-    widget.refresh_devices()
+    _define_stages(mmcore)
 
     assert widget.current_mode() == "spectro"
     assert widget.spectro_group.isVisible()
@@ -816,7 +907,6 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore, monkeypatch) -> None:
     assert widget.piezo_group.isVisible()
     assert widget.piezo_group.step.value() == pytest.approx(0.1)
 
-    widget.piezo_group.stage.setCurrentText("Piezo")
     widget.path.setText("piezo-map")
     config = widget._configuration()
     assert config.mode == "piezo"
@@ -824,18 +914,19 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore, monkeypatch) -> None:
     assert config.piezo_area == ScanArea(1.0, 1.0, 0.1, "Center")
     assert config.inner_scan()[1] == "Piezo"
 
-    widget.piezo_group.stage.clear()
-    with pytest.raises(ValueError, match="piezo XY stage"):
-        widget._configuration()
+    assert widget.tilt_group.isVisible()
 
     widget.mode.setCurrentIndex(widget.mode.findData("piezo_only"))
     assert widget.current_mode() == "piezo_only"
     assert not widget.sample_group.isVisible()
     assert widget.piezo_group.isVisible()
-    widget.refresh_devices()
-    widget.piezo_group.stage.setCurrentText("Piezo")
-    widget.sample_group.stage.clear()
+    assert not widget.tilt_group.isVisible()
+    # no sample stage is needed
+    mmcore.deleteConfig("PLMapStages", "Sample XY")
     assert widget._configuration().mode == "piezo_only"
+    mmcore.deleteConfig("PLMapStages", "Piezo XY")
+    with pytest.raises(ValueError, match="No Piezo XY stage"):
+        widget._configuration()
 
     widget._task = "Mapping"
     widget._on_warning("scans overlap")
@@ -921,19 +1012,12 @@ def test_pl_background_uses_power_lower_limit(tmp_path: Path) -> None:
     ]
 
 
-def _xy_stage_devices(mmcore, monkeypatch: pytest.MonkeyPatch, stages: list[str]):
-    monkeypatch.setattr(
-        mmcore,
-        "getLoadedDevicesOfType",
-        lambda device_type: stages if device_type == DeviceType.XYStage else [],
-    )
-    monkeypatch.setattr(mmcore, "getLoadedDevices", lambda: ["Laser", "Camera"])
-
-
 def test_parse_parameters_validates_values() -> None:
     assert parse_parameters({"mode": "piezo", "unknown": 1}) == {"mode": "piezo"}
-    assert parse_parameters({"sample_scan": {"width_um": 5, "anchor": "Center"}}) == {
-        "sample_scan": {"width_um": 5.0, "anchor": "Center"}
+    # stages of older versions are ignored
+    scan = {"width_um": 5, "anchor": "Center", "take_up_um": 0, "stage": "XY"}
+    assert parse_parameters({"sample_scan": scan}) == {
+        "sample_scan": {"width_um": 5.0, "anchor": "Center", "take_up_um": 0.0}
     }
     for bad in (
         [],
@@ -944,6 +1028,9 @@ def test_parse_parameters_validates_values() -> None:
         {"sample_scan": {"step_um": 0}},
         {"sample_scan": {"width_um": "wide"}},
         {"piezo_scan": {"anchor": "Middle"}},
+        {"sample_scan": {"take_up_um": -1}},
+        {"tilt_correction": "yes"},
+        {"focus_sweep_step_um": 0},
         {"integrated_scans": 0},
         {"exposure_ms": -1},
         {"note": 5},
@@ -953,19 +1040,22 @@ def test_parse_parameters_validates_values() -> None:
 
 
 def test_pl_mapping_parameters_export_import_roundtrip(
-    qtbot, mmcore, monkeypatch, tmp_path: Path
+    qtbot, mmcore, tmp_path: Path
 ) -> None:
-    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro", "Piezo"])
     widget = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(widget)
     widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
     widget.sample_group.width.setValue(40)
-    widget.piezo_group.stage.setCurrentText("Piezo")
+    assert widget.sample_group.take_up is not None
+    assert widget.sample_group.take_up.value() == 20
+    widget.sample_group.take_up.setValue(0)
+    widget.tilt_group.enabled.setChecked(True)
+    widget.tilt_group.sweep_step.setValue(0.5)
     widget.piezo_group.step.setValue(0.05)
     widget.piezo_group.anchor.setCurrentText("Lower left")
     widget.exposure.setValue(123)
     widget.integrated_scans.setValue(4)
-    widget.excitation.setCurrentText("Laser")
+    widget.excitation.setCurrentText("Shutter")
     widget.sample_name.setText("S1")
     widget.path.setText(str(tmp_path / "map.h5"))
     file = tmp_path / "params.json"
@@ -973,7 +1063,9 @@ def test_pl_mapping_parameters_export_import_roundtrip(
     exported = json.loads(file.read_text(encoding="utf-8"))
     assert exported["format"] == "pymmcore-gui/pl-map-parameters"
     assert exported["mode"] == "piezo"
-    assert exported["piezo_scan"]["stage"] == "Piezo"
+    assert exported["sample_scan"]["take_up_um"] == 0
+    assert "take_up_um" not in exported["piezo_scan"]
+    assert "stage" not in exported["piezo_scan"]
 
     other = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(other)
@@ -983,6 +1075,10 @@ def test_pl_mapping_parameters_export_import_roundtrip(
     assert other.piezo_group.isVisibleTo(other)
     assert other.piezo_group.anchor.currentText() == "Lower left"
     assert other.integrated_scans.value() == 4
+    assert other.sample_group.scan_area().take_up_um == 0
+    assert other.spectro_group.scan_area().take_up_um == 20
+    assert other.tilt_group.enabled.isChecked()
+    assert other.tilt_group.sweep_step.value() == 0.5
 
     # a bad file changes nothing and reports the error
     file.write_text('{"mode": "piezo", "exposure_ms": "slow"}', encoding="utf-8")
@@ -993,41 +1089,25 @@ def test_pl_mapping_parameters_export_import_roundtrip(
 
 
 def test_pl_mapping_parameters_persist_between_sessions(
-    qtbot, mmcore, monkeypatch, settings: Settings
+    qtbot, mmcore, settings: Settings
 ) -> None:
-    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro", "Piezo"])
     widget = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(widget)
     widget.spectro_group.height.setValue(7)
     widget.note.setPlainText("keep me")
+    widget.tilt_group.enabled.setChecked(True)
     assert settings.pl_map_parameters["spectro_scan"]["height_um"] == 7
     assert settings.pl_map_parameters["note"] == "keep me"
+    assert settings.pl_map_parameters["tilt_correction"] is True
 
     restored = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(restored)
     assert restored.parameters() == widget.parameters()
 
 
-def test_pl_mapping_stage_restored_after_config_load(
-    qtbot, mmcore, monkeypatch, settings: Settings
-) -> None:
-    settings.pl_map_parameters = {"piezo_scan": {"stage": "Piezo"}}
-    _xy_stage_devices(mmcore, monkeypatch, ["XY"])
-    widget = PLMappingWidget(mmcore=mmcore)
-    qtbot.addWidget(widget)
-    # not loaded yet: remembered, and still saved as the piezo stage
-    assert widget.parameters()["piezo_scan"]["stage"] == "XY"
-    assert widget.piezo_group.preferred_stage == "Piezo"
-
-    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Piezo"])
-    widget.refresh_devices()
-    assert widget.piezo_group.stage.currentText() == "Piezo"
-
-
 def test_pl_mapping_default_parameters_file_wins_on_startup(
-    qtbot, mmcore, monkeypatch, settings: Settings, tmp_path: Path
+    qtbot, mmcore, settings: Settings, tmp_path: Path
 ) -> None:
-    _xy_stage_devices(mmcore, monkeypatch, ["XY", "Spectro"])
     settings.pl_map_parameters = {"exposure_ms": 50.0, "sample_name": "last"}
     defaults = tmp_path / "defaults.json"
     write_parameters_file(defaults, {"exposure_ms": 250.0, "mode": "piezo_only"})
@@ -1051,3 +1131,607 @@ def test_pl_mapping_default_parameters_file_wins_on_startup(
     assert fallback.exposure.value() == 50
     assert fallback.sample_name.text() == "last"
     assert fallback.status.text().startswith("Could not import parameters")
+
+
+# ------------------------------ stage moves -------------------------------
+
+
+class _SlowCore(_FakeCore):
+    """Stages keep moving after `waitForDevice`, as with the Standa adapter."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.targets: dict[str, tuple[float, float]] = {}
+        self.images_while_moving = 0
+
+    def setXYPosition(self, device: str, x: float, y: float) -> None:
+        self.moves.append((device, x, y))
+        self.targets[device] = (x, y)
+
+    def getXYPosition(self, device: str) -> tuple[float, float]:
+        # every reading of the position is a moment in time
+        position = self.xy.get(device, (0.0, 0.0))
+        target = self.targets.get(device, position)
+        moved = tuple(p + (t - p) * 0.5 for p, t in zip(position, target, strict=True))
+        near = all(abs(m - t) < 0.01 for m, t in zip(moved, target, strict=True))
+        self.xy[device] = target if near else (moved[0], moved[1])
+        return position
+
+    def getImage(self) -> np.ndarray:
+        for device, target in self.targets.items():
+            x, y = self.xy.get(device, (0.0, 0.0))
+            if abs(x - target[0]) > 0.1 or abs(y - target[1]) > 0.1:
+                self.images_while_moving += 1
+        return super().getImage()
+
+
+def _steppers(path: Path, *, take_up_um: float) -> PLMapConfig:
+    """3x3 sample grid (20 µm) with a 2x2 spectro grid (10 µm) at each position."""
+    return replace(
+        _config(path),
+        sample_area=ScanArea(40, 40, 20, "Center", take_up_um),
+        spectro_area=ScanArea(10, 10, 10, "Center", take_up_um),
+    )
+
+
+@pytest.mark.parametrize("take_up_um", [0, 15])
+def test_spectra_are_taken_only_once_stages_stopped(
+    tmp_path: Path, take_up_um: float
+) -> None:
+    core = _SlowCore()
+    path = tmp_path / "slow.h5"
+    _PLMapWorker(core, _steppers(path, take_up_um=take_up_um)).run()  # type: ignore[arg-type]
+    with h5py.File(path, "r") as h5_file:
+        assert h5_file["entry/maps/map_0001"].attrs["status"] == "complete"
+    assert core.images_while_moving == 0
+    # this is what would happen without waiting
+    core.setXYPosition("Sample", 50, 50)
+    core.getImage()
+    assert core.images_while_moving == 1
+
+    core = _SlowCore()
+    config = _steppers(tmp_path / "slow-bg.h5", take_up_um=take_up_um)
+    _PLBackgroundWorker(core, config).run()  # type: ignore[arg-type]
+    assert core.images_while_moving == 0
+
+
+def test_stage_that_stops_short_of_its_target_is_an_error(tmp_path: Path) -> None:
+    class _LimitCore(_FakeCore):
+        def setXYPosition(self, device: str, x: float, y: float) -> None:
+            super().setXYPosition(device, min(x, 10.0), y)
+
+    errors: list[str] = []
+    config = _steppers(tmp_path / "limit.h5", take_up_um=0)
+    worker = _PLMapWorker(_LimitCore(), config)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert "'Sample'" in errors[0] and "limit switch" in errors[0]
+
+    core = _FakeCore()
+    core.setPosition = lambda *_: None  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="instead of 50"):
+        move_z(core, "Z", 50, stepper=True)  # type: ignore[arg-type]
+    move_z(core, "Z", 50, stepper=False)  # type: ignore[arg-type]
+
+
+class _BacklashCore(_FakeCore):
+    """Stages that lag behind the position that they report."""
+
+    backlash = 4.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.real: dict[str, tuple[float, float]] = {}
+        self.offsets: dict[str, set[tuple[float, float]]] = {}
+
+    def setXYPosition(self, device: str, x: float, y: float) -> None:
+        super().setXYPosition(device, x, y)
+        play = self.backlash / 2
+        real = self.real.get(device, (0.0, 0.0))
+        self.real[device] = (
+            min(max(real[0], x - play), x + play),
+            min(max(real[1], y - play), y + play),
+        )
+
+    def getImage(self) -> np.ndarray:
+        for device, (x, y) in self.real.items():
+            reported = self.xy[device]
+            self.offsets.setdefault(device, set()).add(
+                (round(x - reported[0], 6), round(y - reported[1], 6))
+            )
+        return super().getImage()
+
+
+@pytest.mark.parametrize(
+    "anchor", ["Center", "Lower left", "Lower right", "Upper left", "Upper right"]
+)
+def test_take_up_makes_backlash_the_same_everywhere(
+    tmp_path: Path, anchor: Any
+) -> None:
+    config = _steppers(tmp_path / "backlash.h5", take_up_um=5)
+    config = replace(
+        config,
+        sample_area=replace(config.sample_area, anchor=anchor),
+        spectro_area=replace(config.spectro_area, anchor=anchor),
+    )
+    core = _BacklashCore()
+    _PLMapWorker(core, config).run()  # type: ignore[arg-type]
+    assert len(core.offsets["Sample"]) == 1
+    assert len(core.offsets["Spectro"]) == 1
+    # one extra move per row of 3, and to return to the start
+    assert [device for device, *_ in core.moves].count("Sample") == 3 * (1 + 3) + 2
+    # the background is taken at the same real positions as the map
+    map_offset = core.offsets["Spectro"]
+    core = _BacklashCore()
+    _PLBackgroundWorker(core, config).run()  # type: ignore[arg-type]
+    assert core.offsets["Spectro"] == map_offset
+
+    # without take-up, rows are shifted against each other
+    core = _BacklashCore()
+    config = _steppers(tmp_path / "shifted.h5", take_up_um=0)
+    _PLMapWorker(core, config).run()  # type: ignore[arg-type]
+    assert len(core.offsets["Sample"]) > 1
+
+
+def test_scan_order_one_way() -> None:
+    axis = np.array([0.0, 1.0])
+    order = [(x, y) for _, _, x, y in _scan_order(axis, axis, "Center", one_way=True)]
+    assert order == [(0, 0), (1, 0), (0, 1), (1, 1)]
+    order = [(x, y) for _, _, x, y in _scan_order(axis, axis, "Center")]
+    assert order == [(0, 0), (1, 0), (1, 1), (0, 1)]
+    order = [
+        (x, y) for _, _, x, y in _scan_order(axis, axis, "Upper right", one_way=True)
+    ]
+    assert order == [(1, 1), (0, 1), (1, 0), (0, 0)]
+
+
+def test_stage_mover_takes_up_backlash_on_reversal() -> None:
+    core = _FakeCore()
+    mover = StageMover(core, "XY", take_up_um=5)  # type: ignore[arg-type]
+    for x, y in ((0, 0), (1, 0), (2, 0), (0, 1), (0, 1)):
+        mover.move(x, y)
+    assert [move[1:] for move in core.moves] == [
+        (-5, -5),  # first move: unknown on which side the stage is
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (-5, 1),  # X reverses for the next row, Y goes on
+        (0, 1),
+        (0, 1),
+    ]
+
+    core = _FakeCore()
+    mover = StageMover(core, "XY", take_up_um=5, approach=(-1, 1))  # type: ignore[arg-type]
+    for x in (2, 1, 3):
+        mover.move(x, 0)
+    assert [x for _, x, _ in core.moves] == [7, 2, 1, 8, 3]
+
+
+def test_take_up_is_saved_with_the_map(tmp_path: Path) -> None:
+    path = tmp_path / "take-up.h5"
+    _PLMapWorker(_FakeCore(), _steppers(path, take_up_um=7)).run()  # type: ignore[arg-type]
+    with h5py.File(path, "r") as h5_file:
+        group = h5_file["entry/maps/map_0001/metadata"]
+        metadata = json.loads(group["summary_json"][()])
+        assert metadata["sample_take_up_um"] == 7
+        assert metadata["inner_take_up_um"] == 7
+        assert metadata["tilt_correction"] is None
+
+
+def test_piezo_scan_is_still_serpentine(tmp_path: Path) -> None:
+    core = _FakeCore()
+    config = replace(
+        _piezo_config(tmp_path / "piezo.h5"),
+        sample_area=ScanArea(1, 1, 1, "Center", take_up_um=5),
+    )
+    _PLMapWorker(core, config).run()  # type: ignore[arg-type]
+    piezo = [(x, y) for device, x, y in core.moves if device == "Piezo"]
+    assert piezo[:4] == [(-0.1, -0.1), (0.1, -0.1), (0.1, 0.1), (-0.1, 0.1)]
+    assert len(piezo) == 17
+
+
+# ---------------------------- tilt correction -----------------------------
+
+
+def _tilt(**kwargs: Any) -> TiltResult:
+    """Return a tilt of 1 µm in X and -2 µm in Y per µm."""
+    values: dict[str, Any] = {
+        "plane": TiltPlane(0, 0, 50, 1.0, -2.0),
+        "points": ((0, 0, 50), (1, 0, 51), (0, 1, 48)),
+        "fit_error_um": 0.0,
+        "drift_um": 0.1,
+        "height_um": 3.0,
+        "piezo_z_range_um": (0, 100),
+        "focus_z_um": 0.0,
+        "focus_z_moved_um": 0.0,
+        "center_um": (0.0, 0.0),
+    }
+    return TiltResult(**{**values, **kwargs})
+
+
+@pytest.mark.parametrize("mode", ["spectro", "piezo"])
+def test_map_follows_the_tilt(tmp_path: Path, mode: str) -> None:
+    path = tmp_path / "tilt.h5"
+    config = _config(path) if mode == "spectro" else _piezo_config(path)
+    config = replace(
+        config, piezo_z_stage="PiezoZ", focus_z_stage="Focus", tilt=_tilt()
+    )
+    core = _FakeCore()
+    core.z["PiezoZ"] = 44.0
+    heights: list[float] = []
+    core.after_image = lambda: heights.append(core.z["PiezoZ"])
+    _PLMapWorker(core, config).run()  # type: ignore[arg-type]
+
+    # the Focus Z stage never moves, and the piezo goes back
+    assert {device for device, _ in core.z_moves} == {"PiezoZ"}
+    assert core.z_moves[-1] == ("PiezoZ", 44.0)
+    with h5py.File(path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        records = [json.loads(r) for r in map_group["metadata/frame_records"]]
+        assert len(records) == len(heights) == 16
+        for record, height in zip(records, heights, strict=True):
+            x, y = record["sample_plane_position_um"]
+            z = record["event"]["metadata"]["piezo_z_um"]
+            assert z == pytest.approx(50 + x - 2 * y)
+            assert height == pytest.approx(z, abs=2e-3)
+        metadata = json.loads(map_group["metadata/summary_json"][()])
+        assert metadata["piezo_z_stage"] == "PiezoZ"
+        assert metadata["tilt_correction"]["plane"]["slope_y"] == -2
+        assert metadata["tilt_correction"]["drift_um"] == 0.1
+
+
+def test_map_does_not_start_if_the_tilt_is_out_of_reach(tmp_path: Path) -> None:
+    path = tmp_path / "tilt-range.h5"
+    config = replace(
+        _config(path), piezo_z_stage="PiezoZ", tilt=_tilt(piezo_z_range_um=(0, 50.5))
+    )
+    core = _FakeCore()
+    errors: list[str] = []
+    worker = _PLMapWorker(core, config)  # type: ignore[arg-type]
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert "Check the tilt again" in errors[0]
+    assert not core.moves and not core.z_moves
+    assert not path.exists()
+
+
+class _TiltedCore(_FakeCore):
+    """The signal depends on how well a tilted sample is in focus."""
+
+    height = 50.0
+    max_moves = 1_000_000
+
+    def getImage(self) -> np.ndarray:
+        if self.after_image is not None:
+            self.after_image()
+        x, y = self.getXYPosition("Sample")
+        # in a map, the piezo moves the sample as well
+        px, py = self.getXYPosition("Piezo")
+        tilt = 0.5 * (x + px) - 0.2 * (y + py)
+        in_focus = self.height + tilt - self.getPosition("Focus")
+        signal = 500 / (1 + ((self.getPosition("PiezoZ") - in_focus) / 3) ** 2)
+        return np.full((1, 3), 1000 + signal)
+
+    def setXYPosition(self, device: str, x: float, y: float) -> None:
+        if len(self.moves) >= self.max_moves:
+            raise RuntimeError("sample stage failed")
+        super().setXYPosition(device, x, y)
+
+
+def _tilt_worker(
+    core: Any, config: PLMapConfig
+) -> tuple[_PLTiltCheckWorker, dict[str, list]]:
+    worker = _PLTiltCheckWorker(
+        core,
+        config,
+        pattern="corners_center",
+        sweep_step_um=1,
+        z_range_fallback=(0, 100),
+    )
+    log: dict[str, list] = {"checked": [], "failed": [], "statusChanged": []}
+    for name, values in log.items():
+        getattr(worker, name).connect(values.append)
+    return worker, log
+
+
+def _tilt_config(path: Path) -> PLMapConfig:
+    return replace(
+        _piezo_config(path),
+        sample_area=ScanArea(20, 20, 10, "Center", take_up_um=5),
+        piezo_z_stage="PiezoZ",
+        focus_z_stage="Focus",
+    )
+
+
+def test_tilt_check_worker(tmp_path: Path) -> None:
+    core = _TiltedCore()
+    core.xy["Sample"] = (3.0, 4.0)
+    core.height = 110.0
+    config = _tilt_config(tmp_path / "check.h5")
+    worker, log = _tilt_worker(core, config)
+    worker.run()
+
+    assert log["statusChanged"] == ["complete"] and not log["failed"]
+    (result,) = log["checked"]
+    assert result.plane.slope_x == pytest.approx(0.5, abs=0.01)
+    assert result.plane.slope_y == pytest.approx(-0.2, abs=0.01)
+    assert result.center_um == (3.0, 4.0)
+    # the sample was too high for the piezo
+    assert core.z["Focus"] == result.focus_z_um == 25
+    assert core.z["PiezoZ"] == pytest.approx(110 + 1.5 - 0.8 - 25, abs=0.2)
+    assert core.xy["Sample"] == (3.0, 4.0)
+    assert {device for device, *_ in core.moves} == {"Sample"}
+
+    # a map can use the result right away
+    _PLMapWorker(core, replace(config, tilt=result)).run()  # type: ignore[arg-type]
+    with h5py.File(config.output_path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        # in focus everywhere
+        assert map_group["data/spectra"][...].min() > 1499
+
+
+def test_tilt_check_worker_restores_stages(tmp_path: Path) -> None:
+    config = _tilt_config(tmp_path / "check.h5")
+    # canceled after Focus Z was moved
+    core = _TiltedCore()
+    core.height = 110.0
+    core.z["PiezoZ"] = 33.0
+    worker, log = _tilt_worker(core, config)
+    core.after_image = lambda: worker.cancel() if core.getPosition("Focus") else None
+    worker.run()
+    assert log["statusChanged"] == ["canceled"]
+    assert not log["failed"] and not log["checked"]
+    assert core.z == {"Focus": 0, "PiezoZ": 33.0}
+    assert ("Focus", 25) in core.z_moves
+    assert core.xy["Sample"] == (0, 0)
+
+    # no signal
+    core = _TiltedCore()
+    core.getImage = lambda: np.ones((1, 3))  # type: ignore[method-assign]
+    worker, log = _tilt_worker(core, config)
+    worker.run()
+    assert log["statusChanged"] == ["error"]
+    assert "focus by hand" in log["failed"][0]
+    assert core.xy["Sample"] == (0, 0)
+    assert not log["checked"]
+
+
+def test_tilt_check_fails_if_the_sample_does_not_return(tmp_path: Path) -> None:
+    """A map must not start around the wrong position."""
+    config = _tilt_config(tmp_path / "check.h5")
+    reference = _TiltedCore()
+    _tilt_worker(reference, config)[0].run()
+
+    core = _TiltedCore()
+    core.max_moves = len(reference.moves) - 1  # all but the last one
+    worker, log = _tilt_worker(core, config)
+    worker.run()
+    assert log["statusChanged"] == ["error"]
+    assert log["failed"] == ["sample stage failed"]
+    assert not log["checked"]
+
+
+def test_tilt_check_respects_the_stage_guard(
+    mmcore: CMMCorePlus, settings: Settings, tmp_path: Path
+) -> None:
+    """Focus Z is not moved where the user does not want it."""
+    _define_stages(mmcore)
+    guarded = install_stage_guard(mmcore)
+    settings.protected_z_stage = "Z"
+    settings.z_limit_um = 10.0
+    mmcore.setPosition("Z1", 20)
+    mmcore.waitForDevice("Z1")
+
+    def image(*_: object) -> np.ndarray:
+        in_focus = 110 - mmcore.getPosition("Z")
+        signal = 500 / (1 + ((mmcore.getPosition("Z1") - in_focus) / 3) ** 2)
+        return np.full((1, 3), 1000 + signal)
+
+    guarded.snapImage = lambda *_: None  # type: ignore[method-assign]
+    guarded.getImage = image  # type: ignore[method-assign, assignment]
+    config = replace(
+        _tilt_config(tmp_path / "check.h5"),
+        sample_stage="XY",
+        piezo_stage="Piezo",
+        piezo_z_stage="Z1",
+        focus_z_stage="Z",
+    )
+    worker, log = _tilt_worker(guarded, config)
+    worker.run()
+    assert log["statusChanged"] == ["error"]
+    assert "above your limit" in log["failed"][0]
+    assert mmcore.getPosition("Z") == 0
+    assert mmcore.getPosition("Z1") == 20
+
+
+@pytest.fixture
+def tilt_widget(qtbot, mmcore) -> PLMappingWidget:
+    _define_stages(mmcore)
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
+    widget.path.setText("tilt-map")
+    return widget
+
+
+def test_pl_mapping_widget_tilt_settings(
+    tilt_widget: PLMappingWidget, settings: Settings, mmcore: CMMCorePlus
+) -> None:
+    group = tilt_widget.tilt_group
+    assert group.pattern.text() == "4 corners + center"
+    assert group.z_range.text() == "0 to 100 µm (Settings)"
+    assert group.stages.text() == "Piezo Z: Z1, Focus Z: Z"
+
+    settings.update(pl_map_tilt_pattern="three_corners", pl_map_piezo_z_max_um=80.0)
+    assert group.pattern.text() == "3 corners"
+    assert group.z_range.text() == "0 to 80 µm (Settings)"
+
+    # the stage guard must watch the Z stage that a tilt check may move
+    install_stage_guard(mmcore)
+    settings.update(protected_z_stage="Z1")
+    assert "not protected" in group.stages.text()
+    settings.update(protected_z_stage="Z")
+    assert "not protected" not in group.stages.text()
+
+    mmcore.deleteConfig("PLMapStages", "Focus Z")
+    assert group.stages.text() == "Piezo Z: Z1, Focus Z: not set"
+    tilt_widget.check_tilt()
+    assert tilt_widget._worker is None
+    assert "No Focus Z stage" in tilt_widget.status.text()
+
+
+def test_pl_mapping_widget_checks_the_tilt_before_a_map(
+    tilt_widget: PLMappingWidget, mmcore: CMMCorePlus, monkeypatch, settings: Settings
+) -> None:
+    widget = tilt_widget
+    started: list[tuple[Any, PLMapConfig, str]] = []
+
+    def start(worker: Any, config: PLMapConfig, task: str) -> None:
+        started.append((worker, config, task))
+        widget._task = task
+
+    monkeypatch.setattr(widget, "_start_worker", start)
+
+    def tasks() -> list[str]:
+        names = [task for *_, task in started]
+        started.clear()
+        return names
+
+    # off by default
+    widget.start_mapping()
+    assert started[-1][1].tilt is None
+    assert tasks() == ["Mapping"]
+
+    widget.tilt_group.enabled.setChecked(True)
+    widget.start_mapping()
+    worker = started[-1][0]
+    assert tasks() == ["Tilt check"]
+    worker.checked.emit(_tilt())
+    widget._on_finished("complete")
+    assert started[-1][1].tilt == _tilt()
+    assert started[-1][0]._config.tilt == _tilt()
+    assert tasks() == ["Mapping"]
+    assert "Height difference 3.00 µm" in widget.tilt_group.result.text()
+    widget._on_finished("complete")
+    assert tasks() == []
+
+    def needs_check() -> bool:
+        """Start a map. If the tilt is checked first, do that but cancel the map."""
+        widget.start_mapping()
+        worker = started[-1][0]
+        checked = isinstance(worker, _PLTiltCheckWorker)
+        if checked:
+            widget.cancel_mapping()
+            x, y = mmcore.getXYPosition("XY")
+            z = mmcore.getPosition("Z")
+            worker.checked.emit(_tilt(center_um=(x, y), focus_z_um=z))
+            widget._on_finished("complete")
+        assert tasks() == (["Tilt check"] if checked else ["Mapping"])
+        return checked
+
+    # the result is used again ...
+    assert not needs_check()
+    # ... unless something changed
+    widget.sample_group.width.setValue(33)
+    assert needs_check()
+    assert not needs_check()
+    settings.update(pl_map_tilt_pattern="three_corners")
+    assert needs_check()
+    assert not needs_check()
+    mmcore.setPosition("Z", 5)
+    mmcore.waitForDevice("Z")
+    assert needs_check()
+    assert not needs_check()
+    mmcore.setXYPosition("XY", 50, 50)
+    mmcore.waitForDevice("XY")
+    assert needs_check()
+    assert not needs_check()
+
+    mmcore.deleteConfig("PLMapStages", "Focus Z")
+    mmcore.defineConfig("PLMapStages", "Focus Z", "Core", "Focus", "Z1")
+    widget.start_mapping()
+    assert widget.status.text() == "Piezo Z and Focus Z must be different stages"
+    assert tasks() == []
+
+    # the tilt does not matter for the piezo alone
+    widget.mode.setCurrentIndex(widget.mode.findData("piezo_only"))
+    widget.start_mapping()
+    assert tasks() == ["Mapping"]
+
+
+@pytest.mark.parametrize("status", ["error", "canceled"])
+def test_pl_mapping_widget_failed_tilt_check_starts_no_map(
+    tilt_widget: PLMappingWidget, monkeypatch, status: str
+) -> None:
+    widget = tilt_widget
+    started: list[str] = []
+
+    def start(_worker: Any, _config: PLMapConfig, task: str) -> None:
+        started.append(task)
+        widget._task = task
+
+    monkeypatch.setattr(widget, "_start_worker", start)
+    widget.tilt_group.enabled.setChecked(True)
+    widget.start_mapping()
+    widget._on_finished(status)
+    assert started == ["Tilt check"]
+    assert widget.tilt_group.result.text() == "Not checked"
+    # ... not even once a later check succeeds
+    widget.check_tilt()
+    widget._on_tilt_checked(_tilt())
+    widget._on_finished("complete")
+    assert started == ["Tilt check", "Tilt check"]
+
+
+def test_pl_mapping_widget_tilt_check_and_map(
+    qtbot,
+    tilt_widget: PLMappingWidget,
+    mmcore: CMMCorePlus,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Run a tilt check and a map with the real worker threads."""
+    widget = tilt_widget
+
+    def image(*_: object) -> np.ndarray:
+        x, y = mmcore.getXYPosition("XY")
+        in_focus = 50 + 0.5 * x - 0.2 * y
+        signal = 500 / (1 + ((mmcore.getPosition("Z1") - in_focus) / 10) ** 2)
+        return np.full((1, 3), 1000 + signal)
+
+    monkeypatch.setattr(mmcore, "snapImage", lambda *_: None)
+    monkeypatch.setattr(mmcore, "getImage", image)
+    monkeypatch.setattr(mmcore, "getImageWidth", lambda: 3)
+    monkeypatch.setattr(mmcore, "getImageHeight", lambda: 1)
+    monkeypatch.setattr(
+        _pl_mapping,
+        "_excitation_properties",
+        lambda *_: ({"PowerSetpoint": "1"}, "1"),
+    )
+    widget.sample_group.step.setValue(5)
+    widget.sample_group._spins["take_up_um"].setValue(2)
+    widget.piezo_group.step.setValue(0.5)
+    widget.tilt_group.sweep_step.setValue(5)
+    widget.tilt_group.enabled.setChecked(True)
+    widget.path.setText(str(tmp_path / "tilt-map.h5"))
+
+    widget.start_mapping()
+    assert not widget.tilt_group.isEnabled()
+    qtbot.waitUntil(
+        lambda: widget.status.text().startswith(("Mapping complete", "Error")),
+        timeout=60_000,
+    )
+    assert widget.status.text().startswith("Mapping complete")
+    assert "Height difference" in widget.tilt_group.result.text()
+    assert widget.tilt_group.isEnabled()
+    worker = widget._worker
+    assert worker is not None
+    assert worker.wait(5000)
+    with h5py.File(tmp_path / "tilt-map.h5", "r") as h5_file:
+        group = h5_file["entry/maps/map_0001"]
+        assert group.attrs["status"] == "complete"
+        metadata = json.loads(group["metadata/summary_json"][()])
+        plane = metadata["tilt_correction"]["plane"]
+        assert plane["slope_x"] == pytest.approx(0.5, abs=0.05)

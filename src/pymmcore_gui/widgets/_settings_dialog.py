@@ -25,6 +25,7 @@ from pymmcore_gui._qt.QtWidgets import (
 )
 from pymmcore_gui._settings import SETTINGS_FILE_NAME, Settings
 from pymmcore_gui._stage_guard import MAX_STEP_UP_UM, high_magnification_presets
+from pymmcore_gui.widgets.CustomWidgets._pl_tilt import TILT_PATTERNS
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -35,6 +36,9 @@ FIELDS = (
     "fallback_to_demo_config",
     "accumulation_number",
     "pl_map_default_parameters_file",
+    "pl_map_tilt_pattern",
+    "pl_map_piezo_z_min_um",
+    "pl_map_piezo_z_max_um",
     "protected_z_stage",
     "z_limit_um",
     "send_error_reports",
@@ -134,6 +138,25 @@ class SettingsDialog(QDialog):
         pl_map_row.addWidget(self.pl_map_browse_button)
         acquisition_form.addRow("Default PL map parameters:", pl_map_row)
 
+        # PL MAP TILT CORRECTION
+        self.pl_map_tilt_pattern = QComboBox(self)
+        for name, label in TILT_PATTERNS.items():
+            self.pl_map_tilt_pattern.addItem(label, name)
+        self.pl_map_tilt_pattern.setToolTip(
+            "Where in the sample scan area the focus is measured to find the tilt"
+        )
+        self.pl_map_piezo_z_min_um = self._position_spin()
+        self.pl_map_piezo_z_max_um = self._position_spin()
+
+        tilt = QGroupBox("PL map tilt correction", self)
+        tilt_form = QFormLayout(tilt)
+        tilt_form.addRow("Leveling points:", self.pl_map_tilt_pattern)
+        tilt_form.addRow("Piezo Z minimum:", self.pl_map_piezo_z_min_um)
+        tilt_form.addRow("Piezo Z maximum:", self.pl_map_piezo_z_max_um)
+        tilt_form.addRow(
+            QLabel("Used only if the piezo Z stage does not report its range.", tilt)
+        )
+
         # SAFETY
         self.protected_z_stage = QComboBox(self)
         self.protected_z_stage.addItem("Default stage in Stage Control", None)
@@ -192,6 +215,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(startup)
         layout.addWidget(acquisition)
+        layout.addWidget(tilt)
         layout.addWidget(safety)
         layout.addWidget(reporting)
         layout.addWidget(settings_file)
@@ -214,6 +238,9 @@ class SettingsDialog(QDialog):
             "pl_map_default_parameters_file": (
                 Path(pl_map_file) if pl_map_file else None
             ),
+            "pl_map_tilt_pattern": self.pl_map_tilt_pattern.currentData(),
+            "pl_map_piezo_z_min_um": self.pl_map_piezo_z_min_um.value(),
+            "pl_map_piezo_z_max_um": self.pl_map_piezo_z_max_um.value(),
             "protected_z_stage": self.protected_z_stage.currentData(),
             "z_limit_um": (
                 self.z_limit_um.value() if self.z_limit_enabled.isChecked() else None
@@ -242,6 +269,14 @@ class SettingsDialog(QDialog):
             self.pl_map_default_parameters_file.setText(
                 str(pl_map_file) if pl_map_file else ""
             )
+        if "pl_map_tilt_pattern" in values:
+            self.pl_map_tilt_pattern.setCurrentIndex(
+                self.pl_map_tilt_pattern.findData(values["pl_map_tilt_pattern"])
+            )
+        if "pl_map_piezo_z_min_um" in values:
+            self.pl_map_piezo_z_min_um.setValue(values["pl_map_piezo_z_min_um"])
+        if "pl_map_piezo_z_max_um" in values:
+            self.pl_map_piezo_z_max_um.setValue(values["pl_map_piezo_z_max_um"])
         if "protected_z_stage" in values:
             self._set_protected_z_stage(values["protected_z_stage"])
         if "z_limit_um" in values:
@@ -252,6 +287,14 @@ class SettingsDialog(QDialog):
             self.send_error_reports.setCurrentIndex(
                 _TRISTATE.index(values["send_error_reports"])
             )
+
+    def _position_spin(self) -> QDoubleSpinBox:
+        """Return a spin box for a stage position in micrometers."""
+        spin = QDoubleSpinBox(self)
+        spin.setRange(-100_000.0, 100_000.0)
+        spin.setDecimals(3)
+        spin.setSuffix(" µm")
+        return spin
 
     def _set_protected_z_stage(self, stage: str | None) -> None:
         index = self.protected_z_stage.findData(stage) if stage else 0

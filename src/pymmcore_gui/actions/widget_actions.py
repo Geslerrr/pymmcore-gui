@@ -217,7 +217,7 @@ def create_stage_positions_widget(parent: QWidget) -> QWidget:
 
 def create_config_wizard(parent: QWidget) -> pmmw.ConfigWizard:
     """Create the Hardware Configuration Wizard."""
-    from pymmcore_widgets import ConfigWizard
+    from pymmcore_gui._config_wizard import ConfigWizard
 
     mmcore = _get_core(parent)
     config_file = mmcore.systemConfigurationFile() or ""
