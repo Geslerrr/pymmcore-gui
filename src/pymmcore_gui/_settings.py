@@ -220,6 +220,12 @@ class SettingsV1(BaseMMSettings):
     """PL mapping widget parameters from the last session."""
     pl_map_default_parameters_file: Path | None = None
     """PL map parameters file loaded on startup instead of the last session's."""
+    pl_map_tilt_pattern: Literal["corners_center", "three_corners"] = "corners_center"
+    """Positions at which PL mapping checks the tilt of the sample."""
+    pl_map_piezo_z_min_um: float = 0.0
+    """Lowest piezo Z position, if the stage does not report its own limits."""
+    pl_map_piezo_z_max_um: float = 100.0
+    """Highest piezo Z position, if the stage does not report its own limits."""
     protected_z_stage: str | None = None
     """Z stage that is checked before it moves up. None means the focus device."""
     z_limit_um: float | None = None
