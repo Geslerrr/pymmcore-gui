@@ -564,6 +564,68 @@ def test_workers_fail_without_usable_calibration(
     assert not path.exists()
 
 
+class _SpectrometerCore(_FakeCore):
+    """A camera that reports its wavelengths and its serial number."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.properties |= {
+            "WavelengthCoefficients": "400 10 1",
+            "SerialNumber": "M1",
+            "DarkCorrection": "On",
+        }
+
+    def hasProperty(self, _device: str, name: str) -> bool:
+        return name in self.properties
+
+
+def test_map_stores_the_calibration_of_the_spectrometer(
+    tmp_path: Path, calibration_file: Path
+) -> None:
+    calibration_file.unlink()  # not needed if the spectrometer knows its wavelengths
+    path = tmp_path / "map.h5"
+    _PLBackgroundWorker(_SpectrometerCore(), _config(path)).run()  # type: ignore[arg-type]
+    _PLMapWorker(_SpectrometerCore(), _config(path)).run()  # type: ignore[arg-type]
+    factors = calibration_file.with_name("sensitivity_M1.csv")
+    factors.write_text("2\n1\n0.5\n[EndOfFile]\n")
+    _PLMapWorker(_SpectrometerCore(), _config(path)).run()  # type: ignore[arg-type]
+    core = _SpectrometerCore()
+    core.properties["AmplitudeCorrection"] = "On"  # the camera corrects its spectra
+    _PLMapWorker(core, _config(path)).run()  # type: ignore[arg-type]
+
+    with h5py.File(path, "r") as h5_file:
+        maps = h5_file["entry/maps"]
+        groups = [h5_file["entry/backgrounds/background_0001"], *maps.values()]
+        assert len(groups) == 4
+        for group in groups:
+            assert group.attrs["status"] == "complete"
+            np.testing.assert_allclose(group["axes/wavelength_nm"], [400, 411, 424])
+            metadata = json.loads(group["metadata/summary_json"][()])
+            assert metadata["camera_properties"]["DarkCorrection"] == "On"
+            assert metadata["camera_properties"]["SerialNumber"] == "M1"
+            assert metadata["wavelength_calibration_file"] == ""
+        assert "intensity_factor" not in maps["map_0001/axes"]
+        assert "intensity_factor" not in maps["map_0003/axes"]
+        factor = maps["map_0002/axes/intensity_factor"]
+        np.testing.assert_allclose(factor, [2, 1, 0.5])
+        assert "background" in factor.attrs["usage"]
+        # the spectra themselves are not corrected
+        np.testing.assert_array_equal(maps["map_0002/data/spectra"][0, 0], [1, 2, 3])
+
+
+def test_map_fails_with_the_sensitivity_of_another_sensor(
+    tmp_path: Path, calibration_file: Path
+) -> None:
+    calibration_file.with_name("sensitivity_M1.csv").write_text("2\n1\n")
+    core = _SpectrometerCore()
+    worker = _PLMapWorker(core, _config(tmp_path / "map.h5"))  # type: ignore[arg-type]
+    errors: list[str] = []
+    worker.failed.connect(errors.append)
+    worker.run()
+    assert "has 2 values but the spectrometer has 3 pixels" in errors[0]
+    assert not core.moves and not (tmp_path / "map.h5").exists()
+
+
 def test_pl_background_writer_numbers_spectro_positions(tmp_path: Path) -> None:
     path = tmp_path / "background.h5"
     writer = HDF5PLBackgroundWriter(path, spectro_shape=(2, 3), metadata={"a": 1})

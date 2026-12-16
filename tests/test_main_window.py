@@ -75,6 +75,13 @@ def test_shutter_toolbar(gui: MicroManagerGUI, qtbot: QtBot) -> None:
     assert len(sh_toolbar.actions()) == 2
 
 
+def test_overexposure_notification(gui: MicroManagerGUI) -> None:
+    for value, count in (("0", 0), ("1", 1), ("0", 1)):
+        gui.mmcore.events.propertyChanged.emit("CCT11", "Overexposed", value)
+        assert len(gui.nm.notifications()) == count
+    assert "CCT11 has been overexposed" in gui.nm.notifications()[0].message
+
+
 def test_save_restore_state(gui: MicroManagerGUI, settings: Settings) -> None:
     assert not gui._open_widgets()
     settings.window.open_widgets.clear()

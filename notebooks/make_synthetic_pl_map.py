@@ -1,14 +1,15 @@
 """Write a synthetic PL map with known peaks, for testing pl_map_analysis.ipynb.
 
 Usage:  uv run python notebooks/make_synthetic_pl_map.py [output.h5]
-            [--no-wavelengths] [--flat-pixel] [--no-background]
+            [--no-wavelengths] [--flat-pixel] [--no-background] [--sensitivity]
 
 The file is produced by the application's own ``HDF5PLBackgroundWriter`` and
 ``HDF5PLMapWriter`` so its layout matches real acquisitions: a 6 x 5 sample grid
 times a 2 x 2 spectro grid, with one background spectrum per spectro position
 (each different) that is added to the map spectra of that position.  Map spectra
 are sums of 3 scans, backgrounds sums of 2.  The ground truth (per scan) is saved
-next to it as ``<output>_truth.npz``.
+next to it as ``<output>_truth.npz``.  It stays the same with ``--sensitivity``, which
+distorts the light like a real sensor and stores the factors that correct this.
 """
 
 from __future__ import annotations
@@ -17,10 +18,14 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from pymmcore_gui.widgets._pl_mapping import PLMapConfig, ScanArea, build_mda_sequence
 from useq import MDAEvent
 
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
+from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
+    PLMapConfig,
+    ScanArea,
+    build_mda_sequence,
+)
 
 HERE = Path(__file__).parent
 FWHM_TO_SIGMA = 1 / (2 * np.sqrt(2 * np.log(2)))
@@ -48,6 +53,11 @@ def main() -> None:
         action="store_true",
         help="do not acquire a background (tests the no-background warning)",
     )
+    parser.add_argument(
+        "--sensitivity",
+        action="store_true",
+        help="make the sensor weaker at both ends (tests the intensity correction)",
+    )
     args = parser.parse_args()
     path = Path(args.output)
     path.unlink(missing_ok=True)
@@ -59,6 +69,10 @@ def main() -> None:
     rng = np.random.default_rng(0)
     map_scans, background_scans = 3, 2
     spectro_shape = (2, 2)  # (y, x); spectro steps: 1 um in x, 1.5 um in y
+    sensitivity = np.ones_like(wavelengths)
+    if args.sensitivity:  # best at 550 nm, with a ripple
+        sensitivity = np.exp(-(((wavelengths - 550) / 130) ** 2))
+        sensitivity *= 1 + 0.1 * np.sin(wavelengths / 4)
 
     # one smooth background per spectro position (number = y * 2 + x), per scan
     backgrounds = np.array(
@@ -158,7 +172,9 @@ def main() -> None:
         spectro_shape=spectro_shape,
     )
     writer.start(
-        np.zeros((1, wavelengths.size)), None if args.no_wavelengths else wavelengths
+        np.zeros((1, wavelengths.size)),
+        None if args.no_wavelengths else wavelengths,
+        1 / sensitivity if args.sensitivity else None,
     )
     for iy, y in enumerate(y_um):
         for ix, x in enumerate(x_um):
@@ -166,7 +182,7 @@ def main() -> None:
             per_scan = backgrounds[py * spectro_shape[1] + px].copy()
             for k in range(2):
                 if np.isfinite(amp[iy, ix, k]):
-                    per_scan += _gauss(
+                    per_scan += sensitivity * _gauss(
                         wavelengths, amp[iy, ix, k], center[iy, ix, k], fwhm[iy, ix, k]
                     )
             spectrum = sum(

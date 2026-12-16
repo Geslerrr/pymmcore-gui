@@ -256,8 +256,17 @@ class HDF5PLMapWriter:
         self._records: h5py.Dataset | None = None
         self._wavelengths: np.ndarray | None = None
 
-    def start(self, first_spectrum: np.ndarray, wavelengths: np.ndarray | None) -> None:
-        """Create map datasets using the first acquired spectrum's dtype."""
+    def start(
+        self,
+        first_spectrum: np.ndarray,
+        wavelengths: np.ndarray | None,
+        sensitivity: np.ndarray | None = None,
+    ) -> None:
+        """Create map datasets using the first acquired spectrum's dtype.
+
+        `sensitivity` is stored as `axes/intensity_factor`, one factor per pixel. The
+        spectra themselves are not corrected.
+        """
         spectrum = _spectrum_vector(first_spectrum)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         h5_file = h5py.File(self.path, "a")
@@ -331,6 +340,9 @@ class HDF5PLMapWriter:
             dataset = axes.create_dataset(name, data=coords)
             dataset.attrs["units"] = "um"
         _create_spectral_axis(axes, wavelengths, spectrum.size)
+        if sensitivity is not None:
+            factor = axes.create_dataset("intensity_factor", data=sensitivity)
+            factor.attrs["usage"] = "corrected = (spectra - background) * factor"
 
     def write(
         self,

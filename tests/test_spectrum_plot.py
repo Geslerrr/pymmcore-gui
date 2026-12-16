@@ -1,16 +1,24 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from matplotlib.backend_bases import MouseEvent
 
+from pymmcore_gui import _wavelength_calibration
+from pymmcore_gui._qt.QtWidgets import QMessageBox
+from pymmcore_gui.widgets.CustomWidgets import _pl_mapping
 from pymmcore_gui.widgets.image_preview._spectrum_plot import SpectrumPlotPreview
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from pymmcore_plus import CMMCorePlus
     from pytestqt.qtbot import QtBot
+
+    from pymmcore_gui._settings import Settings
 
 DIM = np.linspace(0, 100, 50)[None, :]  # one-row frames, like the spectrometer
 BRIGHT = np.linspace(0, 1000, 50)[None, :]
@@ -315,3 +323,308 @@ def test_x_unit_follows_calibration(preview: SpectrumPlotPreview) -> None:
     if preview._wavelengths is not None:
         preview.append(np.ones((1, preview._wavelengths.size)))
         assert preview._x_min.suffix() == " nm"
+
+
+# ------------------------ spectrometers: CCT11 and CCS100 ------------------------
+
+CCS100 = {
+    "SerialNumber": "M1",
+    "WavelengthCoefficients": "400 2 0.1",
+    "DarkCorrection": "Off",
+    "Overexposed": "0",
+}
+CCT11 = {**CCS100, "InternalShutter": "Open"}
+FACTORS = np.linspace(1, 3, 50)
+
+
+class _Spectrometer:
+    """Gives the camera of the test configuration the properties of a spectrometer."""
+
+    def __init__(
+        self, core: CMMCorePlus, monkeypatch: pytest.MonkeyPatch, properties: dict
+    ) -> None:
+        self.core = core
+        self.camera = core.getCameraDevice()
+        self.properties = dict(properties)
+        self.calls: list[tuple[str, str, str]] = []
+        for name in ("hasProperty", "getProperty", "setProperty"):
+            monkeypatch.setattr(core, name, self._wrap(name, getattr(core, name)))
+        monkeypatch.setattr(core, "getImageWidth", lambda: 50)
+
+    def _wrap(self, name: str, original: Any) -> Any:
+        def call(device: str, prop: str, *value: Any) -> Any:
+            mine = device == self.camera and prop in self.properties
+            if name == "hasProperty":
+                return mine or original(device, prop)
+            if name == "getProperty":
+                return self.properties[prop] if mine else original(device, prop)
+            self.calls.append((device, prop, str(value[0])))
+            if mine:
+                self.report(prop, str(value[0]))
+            else:
+                original(device, prop, *value)
+
+        return call
+
+    def report(self, prop: str, value: str) -> None:
+        self.properties[prop] = value
+        self.core.events.propertyChanged.emit(self.camera, prop, value)
+
+
+@pytest.fixture
+def calibration_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "wvl_cal.csv"
+    monkeypatch.setattr(_wavelength_calibration, "WAVELENGTH_CALIBRATION_FILE", path)
+    path.write_text("\n".join(str(500 + i) for i in range(50)))
+    (tmp_path / "sensitivity_M1.csv").write_text("\n".join(str(v) for v in FACTORS))
+    return tmp_path
+
+
+def _shown(preview: SpectrumPlotPreview) -> np.ndarray:
+    return np.asarray(preview._line.get_ydata(), dtype=float)
+
+
+def _shown_x(preview: SpectrumPlotPreview) -> np.ndarray:
+    return np.asarray(preview._line.get_xdata(), dtype=float)
+
+
+def test_wavelengths_of_the_camera(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    spectrometer = _Spectrometer(mmcore, monkeypatch, CCS100)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview.append(DIM)
+    pixels = np.arange(50)
+    expected = 400 + 2 * pixels + 0.1 * pixels**2
+    np.testing.assert_allclose(_shown_x(preview), expected)
+    assert preview.axes.get_xlabel() == "Wavelength (nm)"
+
+    # a camera that doesn't know its wavelengths: the file is used
+    spectrometer.properties.clear()
+    mmcore.events.propertyChanged.emit("Core", "Camera", spectrometer.camera)
+    preview.append(DIM)
+    np.testing.assert_allclose(_shown_x(preview), 500 + pixels)
+    assert not preview._dark.isEnabled() and not preview._intensity.isEnabled()
+
+
+def test_intensity_correction(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    _Spectrometer(mmcore, monkeypatch, CCS100)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview.append(DIM)
+    assert preview._intensity.isEnabled() and not preview._intensity.isChecked()
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+
+    preview._intensity.click()
+    np.testing.assert_allclose(_shown(preview), DIM[0] * FACTORS)
+    assert preview.axes.get_ylabel() == "Corrected intensity"
+    assert _max_fraction(preview, 300) == pytest.approx(0.75)  # scaled again
+    preview.append(BRIGHT)
+    np.testing.assert_allclose(_shown(preview), BRIGHT[0] * FACTORS)
+
+    path = calibration_folder / "spectrum.csv"
+    dialog = "pymmcore_gui._qt.QtWidgets.QFileDialog.getSaveFileName"
+    with patch(dialog, return_value=(str(path), "CSV files (*.csv)")):
+        preview._save_spectrum()
+    assert path.read_text().splitlines()[0] == "wavelength_nm,corrected_intensity"
+    np.testing.assert_allclose(
+        np.loadtxt(path, delimiter=",", skiprows=1)[:, 1], BRIGHT[0] * FACTORS
+    )
+
+    preview._intensity.click()
+    np.testing.assert_allclose(_shown(preview), BRIGHT[0])
+    assert preview.axes.get_ylabel() == "Intensity"
+
+
+def test_camera_corrects_the_intensity_itself(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    properties = {**CCS100, "AmplitudeCorrection": "Off"}
+    spectrometer = _Spectrometer(mmcore, monkeypatch, properties)
+    settings.accumulation_number = 5
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview.append(DIM)
+    preview._intensity.click()
+    np.testing.assert_allclose(_shown(preview), DIM[0] * FACTORS)
+
+    # not multiplied twice, and not added to the spectrum from before
+    spectrometer.report("AmplitudeCorrection", "On")
+    preview.append(DIM)
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+    assert preview._intensity.isChecked() and not preview._intensity.isEnabled()
+    assert preview.axes.get_ylabel() == "Corrected intensity"
+
+    spectrometer.report("AmplitudeCorrection", "Off")
+    preview.append(DIM)
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+    assert preview._intensity.isEnabled() and not preview._intensity.isChecked()
+    assert preview.axes.get_ylabel() == "Intensity"
+
+
+@pytest.mark.parametrize("content", [None, "1\n2\n", "1\nx\n"])
+def test_no_intensity_correction_without_a_usable_table(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+    content: str | None,
+) -> None:
+    file = calibration_folder / "sensitivity_M1.csv"
+    if content is None:
+        file.rename(file.with_name("sensitivity_M2.csv"))  # of another spectrometer
+    else:
+        file.write_text(content)
+    _Spectrometer(mmcore, monkeypatch, CCS100)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview.append(DIM)
+    assert preview._dark.isEnabled() and not preview._intensity.isEnabled()
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+
+
+def test_cct11_corrects_the_intensity_only_with_dark_correction(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    spectrometer = _Spectrometer(mmcore, monkeypatch, CCT11)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview.append(DIM)
+    preview._intensity.click()
+    assert preview._dark.isChecked()
+    assert spectrometer.properties["DarkCorrection"] == "On"
+    # the spectrum on the screen still contains the dark level, so it isn't multiplied
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+    preview.append(DIM)
+    np.testing.assert_allclose(_shown(preview), DIM[0] * FACTORS)
+
+    preview._dark.click()
+    assert spectrometer.properties["DarkCorrection"] == "Off"
+    assert not preview._intensity.isChecked()
+    assert preview._message.get_text() == ""  # it was switched off on purpose
+    preview.append(DIM)
+    np.testing.assert_allclose(_shown(preview), DIM[0])
+
+
+def test_ccs100_records_dark_with_the_light_off(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+    settings: Settings,
+) -> None:
+    # any writable property of the test configuration can play the laser power
+    monkeypatch.setattr(_pl_mapping, "_EXCITATION_POWER_PROPERTY", "Label")
+    laser = next(d for d in mmcore.getLoadedDevices() if "Emission" in d)
+    before = mmcore.getProperty(laser, "Label")
+    settings.pl_map_parameters = {"excitation_device": laser}
+    spectrometer = _Spectrometer(mmcore, monkeypatch, CCS100)
+    original = mmcore.setProperty
+
+    def set_property(device: str, prop: str, value: Any) -> None:
+        if device == laser and value == "0":
+            spectrometer.calls.append((device, prop, "0"))  # the light goes off
+        else:
+            original(device, prop, value)
+
+    monkeypatch.setattr(mmcore, "setProperty", set_property)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    preview._dark.click()
+    assert not preview._dark.isEnabled()
+    qtbot.waitUntil(preview._dark.isEnabled)
+    assert preview._dark.isChecked()
+    assert preview._dark.text() == "Dark correction"
+    assert spectrometer.calls == [
+        (laser, "Label", "0"),
+        (spectrometer.camera, "DarkCorrection", "On"),
+        (laser, "Label", before),
+    ]
+
+
+def test_ccs100_asks_to_block_the_light(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    spectrometer = _Spectrometer(mmcore, monkeypatch, CCS100)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    buttons = QMessageBox.StandardButton
+    with patch.object(QMessageBox, "information", return_value=buttons.Cancel):
+        preview._dark.click()
+    assert not preview._dark.isChecked() and not spectrometer.calls
+
+    with patch.object(QMessageBox, "information", return_value=buttons.Ok):
+        preview._dark.click()
+    qtbot.waitUntil(preview._dark.isEnabled)
+    assert preview._dark.isChecked()
+    assert spectrometer.properties["DarkCorrection"] == "On"
+
+    # a new exposure: the CCS100 ends the dark correction by itself
+    spectrometer.report("DarkCorrection", "Off")
+    assert not preview._dark.isChecked()
+    assert "Dark correction is off" in preview._message.get_text()
+    preview._dark_ended_timer.timeout.emit()  # still active: the message stays
+    assert preview._message.get_text()
+    preview._dark_ended_timer.stop()
+    preview._dark_ended_timer.timeout.emit()
+    assert preview._message.get_text() == ""
+
+
+def test_dark_correction_fails(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    _Spectrometer(mmcore, monkeypatch, CCS100)
+
+    def fail(*_: Any) -> None:
+        raise RuntimeError("not connected")
+
+    monkeypatch.setattr(mmcore, "setProperty", fail)
+    preview = SpectrumPlotPreview(mmcore)
+    qtbot.addWidget(preview)
+    ok = QMessageBox.StandardButton.Ok
+    with (
+        patch.object(QMessageBox, "information", return_value=ok),
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        preview._dark.click()
+        qtbot.waitUntil(lambda: warning.called)
+    assert "not connected" in warning.call_args.args
+    assert preview._dark.isEnabled() and not preview._dark.isChecked()
+
+
+def test_overexposed_message(
+    qtbot: QtBot,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    calibration_folder: Path,
+) -> None:
+    spectrometer = _Spectrometer(mmcore, monkeypatch, {**CCS100, "Overexposed": "1"})
+    preview = SpectrumPlotPreview(mmcore)  # opened while it is already overexposed
+    qtbot.addWidget(preview)
+    assert preview._message.get_text() == "Overexposed for more than 2 s"
+    spectrometer.report("Overexposed", "0")
+    assert preview._message.get_text() == ""
+    spectrometer.report("Overexposed", "1")
+    assert preview._message.get_text() == "Overexposed for more than 2 s"

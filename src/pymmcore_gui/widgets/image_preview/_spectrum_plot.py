@@ -19,19 +19,26 @@ from matplotlib.ticker import (
     NullFormatter,
     ScalarFormatter,
 )
+from superqt.utils import create_worker
 
+from pymmcore_gui._qt.QtCore import QTimer
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 from pymmcore_gui._settings import Settings
-from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
+from pymmcore_gui._wavelength_calibration import (
+    camera_corrects,
+    sensitivity_table,
+    wavelength_axis,
+)
 
 from ._preview_base import ImagePreviewBase
 
@@ -99,7 +106,8 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._spectra: deque[np.ndarray] = deque()
         self._spectrum_sum: np.ndarray | None = None
         self._wavelengths: np.ndarray | None = None
-        self._load_wavelengths()
+        self._sensitivity: np.ndarray | None = None
+        self._camera_corrects = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -133,6 +141,31 @@ class SpectrumPlotPreview(ImagePreviewBase):
             box.valueChanged.connect(self._on_range_edited)
         self._set_x_unit(calibrated=False)
 
+        # Corrections of the CCT11 and the CCS100 (X row)
+        self._dark = QCheckBox(self.DARK_TEXT, self)
+        self._dark.setToolTip("Subtract a dark spectrum, recorded when you tick this")
+        self._dark.clicked.connect(self._on_dark_clicked)
+        rows[0].addWidget(self._dark)
+        self._intensity = QCheckBox("Intensity correction", self)
+        self._intensity.clicked.connect(self._on_intensity_clicked)
+        rows[0].addWidget(self._intensity)
+        # Messages about the camera, in the middle of the upper edge of the plot
+        self._overexposed = False
+        self._message = self.axes.text(
+            0.5,
+            0.97,
+            "",
+            transform=self.axes.transAxes,
+            ha="center",
+            va="top",
+            color="xkcd:light red",
+            weight="bold",
+        )
+        self._dark_ended_timer = QTimer(self)
+        self._dark_ended_timer.setSingleShot(True)
+        self._dark_ended_timer.setInterval(10_000)
+        self._dark_ended_timer.timeout.connect(self._show_messages)
+
         # Data-reading cursor (right end of the X row): when ticked, hovering the
         # plot shows a crosshair over the whole plot at the nearest data point,
         # with its x/y values.
@@ -163,6 +196,8 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._save_button.setEnabled(False)
         self._save_button.clicked.connect(self._save_spectrum)
         rows[1].addWidget(self._save_button)
+
+        self._on_camera_changed()
 
     def append(self, data: np.ndarray) -> None:
         """Add one CCD row to the active accumulation and update the plot."""
@@ -197,9 +232,21 @@ class SpectrumPlotPreview(ImagePreviewBase):
             else:
                 self._spectrum_sum += row
 
-        if self._spectrum_sum is None:
-            return
+        self._show_spectrum()
+
+    def _show_spectrum(self) -> None:
+        """Draw the accumulated spectrum, with the intensity correction if it is on."""
         spectrum = self._spectrum_sum
+        if spectrum is None:
+            return
+        factors = self._sensitivity if self._intensity.isChecked() else None
+        if factors is not None and factors.size == spectrum.size:
+            spectrum = spectrum * factors
+            self.axes.set_ylabel("Corrected intensity")
+        else:
+            self.axes.set_ylabel(
+                "Corrected intensity" if self._camera_corrects else "Intensity"
+            )
         x = self._x_axis(spectrum.size)
         self._line.set_data(x, spectrum)
         self._save_button.setEnabled(True)
@@ -222,6 +269,134 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._spectra.clear()
         self._spectrum_sum = None
         super()._on_streaming_start()
+
+    # ------------------- corrections and camera messages -------------------
+
+    DARK_TEXT = "Dark correction"
+
+    def _camera_has(self, prop: str) -> bool:
+        if (core := self._mmc) is None or not (camera := core.getCameraDevice()):
+            return False
+        return bool(core.hasProperty(camera, prop))
+
+    def _on_camera_changed(self) -> None:
+        """Read the calibration and the state of the current camera."""
+        if (core := self._mmc) is None:
+            return
+        self._wavelengths = self._sensitivity = None
+        try:
+            self._wavelengths = wavelength_axis(core)
+        except (OSError, ValueError) as exc:
+            # The live preview keeps working on a pixel axis.
+            logger.warning("Wavelength calibration unavailable: %s", exc)
+        try:
+            self._sensitivity = sensitivity_table(core)
+        except ValueError as exc:
+            logger.warning("Intensity correction unavailable: %s", exc)
+
+        self._intensity.setEnabled(self._sensitivity is not None)
+        self._intensity.setToolTip(
+            "Multiply by the factory correction for the sensitivity of each pixel"
+            if self._sensitivity is not None
+            else "There is no table for this spectrometer yet.\n"
+            "scripts/save_sensitivity.py reads it from the spectrometer."
+        )
+        if self._sensitivity is None:
+            self._intensity.setChecked(False)
+        was_corrected, self._camera_corrects = (
+            self._camera_corrects,
+            camera_corrects(core),
+        )
+        if self._camera_corrects:
+            self._intensity.setChecked(True)
+            self._intensity.setToolTip(
+                "The camera corrects its spectra (property AmplitudeCorrection)"
+            )
+        elif was_corrected:
+            self._intensity.setChecked(False)
+
+        def state(prop: str) -> str:
+            if not self._camera_has(prop):
+                return ""
+            return str(core.getProperty(core.getCameraDevice(), prop))
+
+        dark = state("DarkCorrection")
+        self._dark.setEnabled(bool(dark))
+        self._dark.setChecked(dark == "On")
+        self._overexposed = state("Overexposed") == "1"
+        self._show_messages()
+
+    def _on_dark_clicked(self, on: bool) -> None:
+        if (core := self._mmc) is None:
+            return
+        camera = core.getCameraDevice()
+        if not on or self._camera_has("InternalShutter"):
+            core.setProperty(camera, "DarkCorrection", "On" if on else "Off")
+            return
+
+        # The light must be off while the CCS100 records its dark spectrum.
+        source = Settings.instance().pl_map_parameters.get("excitation_device", "")
+        if source not in core.getLoadedDevices():
+            source = ""
+            answer = QMessageBox.information(
+                self,
+                "Dark correction",
+                "Block the light to the spectrometer, then click OK.\n\nThis happens "
+                "automatically if you choose the excitation device in PL mapping.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Ok:
+                self._dark.setChecked(False)
+                return
+
+        from pymmcore_gui.widgets.CustomWidgets._pl_mapping import record_dark_spectrum
+
+        self._dark.setEnabled(False)
+        self._dark.setText("Recording dark spectrum…")
+        worker = create_worker(record_dark_spectrum, core, camera, source)
+        worker.returned.connect(self._on_dark_recorded)
+        worker.start()
+
+    def _on_dark_recorded(self, error: str) -> None:
+        self._dark.setText(self.DARK_TEXT)
+        self._on_camera_changed()
+        if error:
+            QMessageBox.warning(self, "Dark correction", error)
+
+    def _on_dark_correction_changed(self, on: bool) -> None:
+        # The CCS100 ends it by itself, because a dark spectrum only fits one exposure.
+        if self._dark.isChecked() and not on:
+            self._dark_ended_timer.start()
+        elif on:
+            self._dark_ended_timer.stop()
+        self._dark.setChecked(on)
+        if not on and self._camera_has("InternalShutter"):
+            self._intensity.setChecked(False)  # see _on_intensity_clicked
+        # don't add up spectra with and without dark correction
+        self._spectra.clear()
+        self._spectrum_sum = None
+        self._show_messages()
+
+    def _on_intensity_clicked(self, on: bool) -> None:
+        # The dark level must not be multiplied. The driver of the CCS100 subtracts it,
+        # the CCT11 needs the dark correction for this.
+        needs_dark = self._camera_has("InternalShutter") and not self._dark.isChecked()
+        if on and needs_dark:
+            self._dark.setChecked(True)
+            self._on_dark_clicked(True)
+        self._show_spectrum()
+        if self._auto_y.isChecked():
+            self._auto_scale_y(force=True)
+            self._redraw()
+
+    def _show_messages(self) -> None:
+        lines = []
+        if self._overexposed:
+            lines.append("Overexposed for more than 2 s")
+        if self._dark_ended_timer.isActive():
+            lines.append("Dark correction is off. Record it again for a new exposure")
+        self._message.set_text("\n".join(lines))
+        self._redraw()
 
     # Auto Y: keep the Y range while the data maximum sits within this band of the
     # visible range; otherwise rescale so the maximum lands at Y_TARGET.
@@ -548,18 +723,6 @@ class SpectrumPlotPreview(ImagePreviewBase):
             return self._wavelengths
         return np.arange(size)
 
-    def _load_wavelengths(self) -> None:
-        """Read the CCS100 wavelength calibration from file."""
-        core = self._mmc
-        self._wavelengths = None
-        if core is None:
-            return
-        try:
-            self._wavelengths = load_wavelength_calibration()
-        except (OSError, ValueError) as exc:
-            # The live preview keeps working on a pixel axis.
-            logger.warning("Wavelength calibration unavailable: %s", exc)
-
     def _save_spectrum(self) -> None:
         """Save the currently displayed spectrum as CSV data or a PNG plot."""
         filters = "CSV files (*.csv);;PNG images (*.png)"
@@ -586,17 +749,33 @@ class SpectrumPlotPreview(ImagePreviewBase):
         x, intensity = self._line.get_data()
         x_label = self.axes.get_xlabel()
         x_header = "wavelength_nm" if x_label == "Wavelength (nm)" else "pixel"
+        corrected = self.axes.get_ylabel().startswith("Corrected")
+        y_header = "corrected_intensity" if corrected else "intensity"
         np.savetxt(
             destination,
             np.column_stack((x, intensity)),
             delimiter=",",
-            header=f"{x_header},intensity",
+            header=f"{x_header},{y_header}",
             comments="",
         )
 
     def _on_system_config_loaded(self) -> None:
-        self._load_wavelengths()
+        self._on_camera_changed()
 
     def _on_property_changed(self, dev: str, prop: str, value: str) -> None:
-        if "ccs100" in dev.casefold():
-            self._load_wavelengths()
+        if (core := self._mmc) is None:
+            return
+        if (dev, prop) == ("Core", "Camera"):
+            self._on_camera_changed()
+        elif dev != core.getCameraDevice():
+            return
+        elif prop == "Overexposed":
+            self._overexposed = value == "1"
+            self._show_messages()
+        elif prop == "DarkCorrection":
+            self._on_dark_correction_changed(value == "On")
+        elif prop == "AmplitudeCorrection":
+            # don't add up spectra with and without correction
+            self._spectra.clear()
+            self._spectrum_sum = None
+            self._on_camera_changed()

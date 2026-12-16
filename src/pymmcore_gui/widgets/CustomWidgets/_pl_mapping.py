@@ -235,9 +235,24 @@ def build_mda_sequence(
     )
 
 
-def _wavelength_axis(n_pixels: int) -> np.ndarray:
-    """Read the wavelength calibration file; raise if it is missing or unusable."""
-    return _wavelength_calibration.load_wavelength_calibration(n_pixels)
+def _camera_metadata(mmc: CMMCorePlus) -> dict[str, object]:
+    """Describe the camera, including settings such as its dark correction."""
+    camera = str(mmc.getCameraDevice())
+    properties = {
+        str(name): str(mmc.getProperty(camera, name))
+        for name in mmc.getDevicePropertyNames(camera)
+    }
+    # a spectrometer with its own calibration doesn't use the file
+    calibration_file = (
+        ""
+        if properties.get("WavelengthCoefficients")
+        else str(_wavelength_calibration.WAVELENGTH_CALIBRATION_FILE)
+    )
+    return {
+        "camera_label": camera,
+        "camera_properties": properties,
+        "wavelength_calibration_file": calibration_file,
+    }
 
 
 def _acquire_spectrum(mmc: CMMCorePlus, integrated_scans: int) -> np.ndarray:
@@ -395,6 +410,33 @@ class _DarkExcitation:
                 logger.exception("Could not restore excitation %s", what)
                 errors.append(f"Could not restore {device} {what}: {exc}")
         return errors
+
+
+def record_dark_spectrum(mmc: CMMCorePlus, camera: str, excitation: str) -> str:
+    """Switch on the dark correction of a camera that has no shutter (the CCS100).
+
+    The excitation source, if any, is off while the camera records its dark spectrum.
+    Return a message about what failed, or "".
+    """
+    errors: list[str] = []
+    dark: _DarkExcitation | None = None
+    try:
+        if excitation:
+            properties, power = _excitation_properties(mmc, excitation)
+            power_property = next(
+                name
+                for name in properties
+                if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
+            )
+            dark = _DarkExcitation(mmc, excitation, power_property)
+            dark.apply(power)
+        mmc.setProperty(camera, "DarkCorrection", "On")  # returns once it is recorded
+    except Exception as exc:
+        errors.append(str(exc))
+    finally:
+        if dark is not None:
+            errors += dark.restore()
+    return "; ".join(errors)
 
 
 def _format_number(value: float) -> str:
@@ -636,17 +678,19 @@ class _PLMapWorker(QThread):
             # Backgrounds depend on the spectro position; it is fixed in piezo mode.
             spectro_shape = (1, 1) if piezo_mode else inner_shape
             self._mmc.setExposure(cfg.exposure_ms)
-            camera = str(self._mmc.getCameraDevice())
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
-            wavelengths = _wavelength_axis(pixel_width)
+            wavelengths = _wavelength_calibration.wavelength_axis(
+                self._mmc, pixel_width
+            )
+            sensitivity = _wavelength_calibration.sensitivity_table(self._mmc)
             if cfg.tilt is not None:
                 focus = _PiezoFocus(self._mmc, cfg.piezo_z_stage, cfg.tilt)
                 focus.check(plan.corners())
             metadata = {
                 "sample_name": cfg.sample_name,
                 "note": cfg.note,
-                "camera_label": camera,
+                **_camera_metadata(self._mmc),
                 "excitation_device": cfg.excitation_device,
                 "excitation_power": excitation_power,
                 "excitation_power_property": _EXCITATION_POWER_PROPERTY,
@@ -669,9 +713,6 @@ class _PLMapWorker(QThread):
                 "inner_take_up_um": inner_area.take_up_um,
                 "piezo_z_stage": cfg.piezo_z_stage if cfg.tilt else "",
                 "tilt_correction": cfg.tilt.metadata() if cfg.tilt else None,
-                "wavelength_calibration_file": str(
-                    _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
-                ),
             }
             if piezo_mode:
                 metadata["piezo_stage"] = inner_stage
@@ -689,7 +730,9 @@ class _PLMapWorker(QThread):
                 inner_name=inner_name,
             )
             writer.start(
-                np.empty((pixel_height, pixel_width), dtype=np.float64), wavelengths
+                np.empty((pixel_height, pixel_width), dtype=np.float64),
+                wavelengths,
+                sensitivity,
             )
             done = 0
             sample_mover = StageMover(
@@ -842,10 +885,11 @@ class _PLBackgroundWorker(QThread):
                 )
             total = len(points)
             self._mmc.setExposure(cfg.exposure_ms)
-            camera = str(self._mmc.getCameraDevice())
             pixel_width = int(self._mmc.getImageWidth())
             pixel_height = int(self._mmc.getImageHeight())
-            wavelengths = _wavelength_axis(pixel_width)
+            wavelengths = _wavelength_calibration.wavelength_axis(
+                self._mmc, pixel_width
+            )
             # Darken only once the settings are known to be usable.
             dark = _DarkExcitation(self._mmc, cfg.excitation_device, power_property)
             dark_state = dark.apply(excitation_power)
@@ -853,7 +897,7 @@ class _PLBackgroundWorker(QThread):
                 "kind": "pl_background",
                 "sample_name": cfg.sample_name,
                 "note": cfg.note,
-                "camera_label": camera,
+                **_camera_metadata(self._mmc),
                 "excitation_device": cfg.excitation_device,
                 "excitation_power_before": excitation_power,
                 "excitation_power_during": dark_state,
@@ -868,9 +912,6 @@ class _PLBackgroundWorker(QThread):
                 ),
                 "spectro_area": None if piezo_mode else asdict(cfg.spectro_area),
                 "spectro_grid_shape": spectro_shape,
-                "wavelength_calibration_file": str(
-                    _wavelength_calibration.WAVELENGTH_CALIBRATION_FILE
-                ),
             }
             writer = HDF5PLBackgroundWriter(
                 cfg.output_path, spectro_shape=spectro_shape, metadata=metadata
