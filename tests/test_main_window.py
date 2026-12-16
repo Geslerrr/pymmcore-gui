@@ -35,7 +35,6 @@ def gui(qtbot: QtBot, qapp: QApplication) -> Iterator[MicroManagerGUI]:
 def test_main_window_widget_actions(
     gui: MicroManagerGUI, w_action: WidgetAction
 ) -> None:
-    gui = MicroManagerGUI()
     action = gui.get_action(w_action)
     with patch.object(QDialog, "exec", lambda x: x.show()):
         wdg = gui.get_widget(w_action)
@@ -51,7 +50,6 @@ def test_main_window_widget_actions(
 
 @pytest.mark.parametrize("c_action", list(CoreAction))
 def test_main_window_core_actions(gui: MicroManagerGUI, c_action: CoreAction) -> None:
-    gui = MicroManagerGUI()
     with patch.object(QDialog, "exec", lambda x: x.show()):
         _ = gui.get_action(c_action)
     assert c_action in gui._qactions

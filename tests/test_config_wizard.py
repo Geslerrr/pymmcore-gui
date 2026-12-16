@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 from pymmcore_plus import CMMCorePlus, DeviceType
 from pymmcore_plus.model import AvailableDevice, Microscope
+from pymmcore_widgets.hcwizard._dev_setup_dialog import DeviceSetupDialog
 
 from pymmcore_gui._config_wizard import ConfigWizard, drop_repeated_devices
 
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pytestqt.qtbot import QtBot
+
+    from pymmcore_gui._qt.QtWidgets import QTableWidget, QWidget
 
 PORT = "Device,COM3,DemoCamera,DCam"
 SPEED = "Property,COM3,MaximumExposureMs"
@@ -120,3 +123,42 @@ def test_port_chosen_in_wizard_is_saved(wizard: ConfigWizard, tmp_path: Path) ->
 def test_drop_repeated_devices() -> None:
     assert drop_repeated_devices(CONFIG) == CONFIG.rstrip("\n")
     assert drop_repeated_devices(BROKEN) == CONFIG.rstrip("\n")
+
+
+def _editors(table: QTableWidget) -> list[QWidget]:
+    return [table.cellWidget(r, 1) for r in range(table.rowCount())]
+
+
+def test_edit_dialog_can_change_init_properties(
+    wizard: ConfigWizard, mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    """The "Edit" dialog of an initialized device lets you change its settings."""
+    _modify(wizard, CONFIG)
+    assert mmcore.getDeviceInitializationState("COM3")
+    dlg = DeviceSetupDialog.for_loaded_device(mmcore, "COM3")
+    qtbot.addWidget(dlg)
+    (editor,) = _editors(dlg.prop_table)
+    assert editor.isEnabled()
+
+    editor.setValue(7000)
+    dlg._on_ok_clicked()
+    assert float(mmcore.getProperty("COM3", "MaximumExposureMs")) == 7000
+    assert mmcore.getDeviceInitializationState("COM3")
+
+
+def test_edit_dialog_can_change_port_settings(
+    wizard: ConfigWizard, mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    """The settings of an initialized port can be changed with its device."""
+    _modify(wizard, CONFIG)
+    dlg = DeviceSetupDialog.for_loaded_device(mmcore, "Dev")
+    qtbot.addWidget(dlg)
+    dlg.com_table.rebuild_port("COM3")
+    rows = dict(zip(dlg.com_table.iterRows(), _editors(dlg.com_table), strict=True))
+    (editor,) = (w for (name, _), w in rows.items() if name == "MaximumExposureMs")
+    assert editor.isEnabled()
+
+    editor.setValue(7000)
+    dlg._on_ok_clicked()
+    assert float(mmcore.getProperty("COM3", "MaximumExposureMs")) == 7000
+    assert mmcore.getDeviceInitializationState("COM3")
