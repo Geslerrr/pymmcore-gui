@@ -13,9 +13,15 @@ from superqt.utils import WorkerBase
 
 from pymmcore_gui import __version__
 from pymmcore_gui._main_window import ICON, MicroManagerGUI
-from pymmcore_gui._qt.QtCore import QTimer, Signal
-from pymmcore_gui._qt.QtGui import QIcon
-from pymmcore_gui._qt.QtWidgets import QApplication, QCheckBox, QMessageBox, QWidget
+from pymmcore_gui._qt.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal
+from pymmcore_gui._qt.QtGui import QIcon, QKeyEvent, QKeySequence
+from pymmcore_gui._qt.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDoubleSpinBox,
+    QMessageBox,
+    QWidget,
+)
 from pymmcore_gui._settings import Settings
 from pymmcore_gui._stage_guard import StageMoveRefusedError
 
@@ -57,11 +63,56 @@ def _set_osx_app_name(app_title: str) -> None:
             lib.CPSSetProcessName(psn_p, app_title.encode("utf-8"))
 
 
+class _DecimalCommaFilter(QObject):
+    """Lets a comma be typed or pasted as the decimal mark in any `QDoubleSpinBox`."""
+
+    def on_focus_changed(self, _old: QWidget | None, new: QWidget | None) -> None:
+        # Filter only the box that is being edited: a filter on the application would
+        # run for every event. (Installing it again on the same box does nothing.)
+        if isinstance(new, QDoubleSpinBox):
+            new.installEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            isinstance(watched, QDoubleSpinBox)
+            and isinstance(event, QKeyEvent)
+            and event.type() == QEvent.Type.KeyPress
+        ):
+            if event.text() == ",":
+                key = Qt.Key.Key_Period
+                point = QKeyEvent(event.type(), key, event.modifiers(), ".")
+                QApplication.sendEvent(watched, point)
+                return True
+            if event.matches(QKeySequence.StandardKey.Paste):
+                text = QApplication.clipboard().text().strip()
+                if text.count(",") == 1 and "." not in text:
+                    watched.lineEdit().insert(text.replace(",", "."))
+                    return True
+        return super().eventFilter(watched, event)
+
+
+def _use_decimal_point() -> None:
+    """Read and show numbers with a decimal point, whatever the system's language is.
+
+    Micro-Manager and some widgets always write a decimal point. If the system uses a
+    comma, spin boxes ignore a typed point without any warning: "1.25" becomes 125.
+    """
+    # Most English locales ignore a comma in the same way, as a thousands separator.
+    # In Swiss English that is an apostrophe, so a misplaced comma is refused instead.
+    locale = QLocale(QLocale.Language.English, QLocale.Country.Switzerland)
+    locale.setNumberOptions(QLocale.NumberOption.OmitGroupSeparator)
+    QLocale.setDefault(locale)
+
+
 class MMQApplication(QApplication):
     exceptionRaised = Signal(BaseException)
 
     def __init__(self, argv: list[str]) -> None:
         super().__init__(argv)
+
+        _use_decimal_point()
+        self._decimal_comma_filter = _DecimalCommaFilter(self)
+        self.focusChanged.connect(self._decimal_comma_filter.on_focus_changed)
 
         self.setWindowIcon(QIcon(str(ICON)))
         self.setApplicationName(APP_NAME)
