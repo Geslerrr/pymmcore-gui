@@ -534,6 +534,138 @@ class HDF5PLBackgroundWriter:
         self._positions = None
 
 
+class HDF5SweepWriter:
+    """Append one stage sweep of spectra to an HDF5 file.
+
+    Stored like the PL maps and backgrounds, under `entry/sweeps/sweep_NNNN`:
+
+    - `data/spectra` (step, wavelength): one spectrum per sweep step
+    - `data/valid` (step,): True where a spectrum was written
+    - `data/position_um` (step,): the stage position read back at each step
+    - `axes/position_um` (step,): the planned stage positions
+    - `axes/wavelength_nm`, or `axes/pixel` without a matching calibration
+    - `metadata/summary_json`, plus one JSON `metadata/frame_records` entry per step
+
+    The group's `status` attribute ends as complete, canceled, failed, or
+    stage_limit (the stage couldn't reach the next position). For the last two,
+    the `error` attribute says why.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        positions_um: np.ndarray | list[float],
+        metadata: dict[str, Any],
+    ) -> None:
+        self.path = Path(path)
+        self.positions_um = np.asarray(positions_um, dtype=np.float64)
+        self.metadata = metadata
+        self._file: h5py.File | None = None
+        self._group: h5py.Group | None = None
+        self._data: h5py.Dataset | None = None
+        self._valid: h5py.Dataset | None = None
+        self._positions: h5py.Dataset | None = None
+        self._records: h5py.Dataset | None = None
+
+    def start(self, first_spectrum: np.ndarray, wavelengths: np.ndarray | None) -> None:
+        """Create the sweep datasets using the first spectrum's size and dtype."""
+        spectrum = _spectrum_vector(first_spectrum)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        h5_file = h5py.File(self.path, "a")
+        self._file = h5_file
+        entry = h5_file.require_group("entry")
+        if "schema" not in entry.attrs:
+            entry.attrs["schema"] = "pymmcore-gui-mda-hdf5"
+        if "schema_version" not in entry.attrs:
+            entry.attrs["schema_version"] = "2.0"
+        sweeps = entry.require_group("sweeps")
+        number = 1
+        while f"sweep_{number:04d}" in sweeps:
+            number += 1
+        group = sweeps.create_group(f"sweep_{number:04d}")
+        self._group = group
+        group.attrs["status"] = "acquiring"
+        group.attrs["mode"] = "stage_sweep"
+        metadata_group = group.create_group("metadata")
+        metadata_group.create_dataset(
+            "summary_json",
+            data=json.dumps(self.metadata, default=_json_default),
+            dtype=h5py.string_dtype("utf-8"),
+        )
+        self._records = metadata_group.create_dataset(
+            "frame_records",
+            shape=(0,),
+            maxshape=(None,),
+            chunks=(128,),
+            dtype=h5py.string_dtype("utf-8"),
+        )
+        count = self.positions_um.size
+        data_group = group.create_group("data")
+        data = data_group.create_dataset(
+            "spectra",
+            shape=(count, spectrum.size),
+            dtype=spectrum.dtype,
+            chunks=(1, spectrum.size),
+            fillvalue=0,
+        )
+        self._data = data
+        data.attrs["axes"] = json.dumps(["step", "wavelength"])
+        self._valid = data_group.create_dataset(
+            "valid", shape=(count,), dtype=np.bool_, fillvalue=False
+        )
+        self._positions = data_group.create_dataset(
+            "position_um", shape=(count,), dtype=np.float64, fillvalue=np.nan
+        )
+        self._positions.attrs["units"] = "um"
+        axes = group.create_group("axes")
+        planned = axes.create_dataset("position_um", data=self.positions_um)
+        planned.attrs["units"] = "um"
+        _create_spectral_axis(axes, wavelengths, spectrum.size)
+
+    def write(
+        self,
+        spectrum: np.ndarray,
+        *,
+        step: int,
+        position_um: float,
+        record: dict[str, Any] | None = None,
+    ) -> None:
+        """Write the spectrum of one step, with extra details in `record`."""
+        if (
+            self._file is None
+            or self._data is None
+            or self._valid is None
+            or self._positions is None
+            or self._records is None
+        ):
+            raise RuntimeError("Sweep writer has not been started")
+        self._data[step] = _spectrum_vector(spectrum)
+        self._positions[step] = position_um
+        self._valid[step] = True
+        details = {"step": step, "position_um": position_um, **(record or {})}
+        self._records.resize((len(self._records) + 1,))
+        self._records[-1] = json.dumps(details, default=_json_default)
+        self._file.flush()  # a sweep is slow: keep the steps so far if the app quits
+
+    def close(self, status: str = "complete", error: str | None = None) -> None:
+        """Flush and close the file with the final acquisition status."""
+        if self._file is None:
+            return
+        if self._group is not None:
+            self._group.attrs["status"] = status
+            if error:
+                self._group.attrs["error"] = error
+        self._file.flush()
+        self._file.close()
+        self._file = None
+        self._group = None
+        self._data = None
+        self._valid = None
+        self._positions = None
+        self._records = None
+
+
 def background_number(
     spectro_index: tuple[int, int], spectro_shape: tuple[int, int]
 ) -> int:
