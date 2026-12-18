@@ -164,9 +164,9 @@ def create_camera_roi(parent: QWidget) -> pmmw.CameraRoiWidget:
 
 def create_config_groups(parent: QWidget) -> pmmw.GroupPresetTableWidget:
     """Create the Config Groups widget."""
-    from pymmcore_widgets import GroupPresetTableWidget
+    from pymmcore_gui.widgets._config_groups import ConfigGroupsWidget
 
-    return GroupPresetTableWidget(parent=parent, mmcore=_get_core(parent))
+    return ConfigGroupsWidget(parent=parent, mmcore=_get_core(parent))
 
 
 def create_pixel_config(parent: QWidget) -> pmmw.PixelConfigurationWidget:

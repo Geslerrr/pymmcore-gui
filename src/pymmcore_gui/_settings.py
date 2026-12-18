@@ -226,6 +226,12 @@ class SettingsV1(BaseMMSettings):
     """Lowest piezo Z position, if the stage does not report its own limits."""
     pl_map_piezo_z_max_um: float = 100.0
     """Highest piezo Z position, if the stage does not report its own limits."""
+    pl_map_retract_um: float | None = Field(default=None, gt=0)
+    """How far PL mapping lowers Focus Z before it changes the objective.
+
+    None means that this was not decided, so that it must not change the objective."""
+    pl_map_timing: dict[str, float] = Field(default_factory=dict)
+    """Measured durations, with which PL mapping estimates how long a map takes."""
     protected_z_stage: str | None = None
     """Z stage that is checked before it moves up. None means the focus device."""
     z_limit_um: float | None = None

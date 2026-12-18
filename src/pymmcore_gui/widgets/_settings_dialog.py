@@ -41,6 +41,7 @@ FIELDS = (
     "pl_map_piezo_z_max_um",
     "protected_z_stage",
     "z_limit_um",
+    "pl_map_retract_um",
     "send_error_reports",
 )
 """Names of the settings that can be edited in the `SettingsDialog`."""
@@ -174,6 +175,26 @@ class SettingsDialog(QDialog):
         z_limit_row.addWidget(self.z_limit_enabled)
         z_limit_row.addWidget(self.z_limit_um, 1)
 
+        self.retract_enabled = QCheckBox(self)
+        self.pl_map_retract_um = QDoubleSpinBox(self)
+        self.pl_map_retract_um.setDecimals(0)
+        self.pl_map_retract_um.setRange(1, 1_000_000)
+        self.pl_map_retract_um.setValue(1000)
+        self.pl_map_retract_um.setSuffix(" µm")
+        self.pl_map_retract_um.setEnabled(False)
+        self.retract_enabled.toggled.connect(self.pl_map_retract_um.setEnabled)
+        retract_tip = (
+            "How far the PL Mapping queue lowers the Focus Z stage before it changes "
+            "the objective.\nIt must be far enough for every objective to turn "
+            "without touching the sample, and within the range of the stage.\nThe "
+            "queue can't start until this is set."
+        )
+        self.retract_enabled.setToolTip(retract_tip)
+        self.pl_map_retract_um.setToolTip(retract_tip)
+        retract_row = QHBoxLayout()
+        retract_row.addWidget(self.retract_enabled)
+        retract_row.addWidget(self.pl_map_retract_um, 1)
+
         self.high_magnification_info = QLabel(_high_magnification_info(mmcore), self)
         self.high_magnification_info.setWordWrap(True)
 
@@ -181,6 +202,7 @@ class SettingsDialog(QDialog):
         safety_form = QFormLayout(safety)
         safety_form.addRow("Z stage to protect:", self.protected_z_stage)
         safety_form.addRow("Warn before moving above:", z_limit_row)
+        safety_form.addRow("Lower Focus Z to change objectives by:", retract_row)
         safety_form.addRow(self.high_magnification_info)
 
         # ERROR REPORTING
@@ -245,6 +267,11 @@ class SettingsDialog(QDialog):
             "z_limit_um": (
                 self.z_limit_um.value() if self.z_limit_enabled.isChecked() else None
             ),
+            "pl_map_retract_um": (
+                self.pl_map_retract_um.value()
+                if self.retract_enabled.isChecked()
+                else None
+            ),
             "send_error_reports": _TRISTATE[self.send_error_reports.currentIndex()],
         }
 
@@ -283,6 +310,11 @@ class SettingsDialog(QDialog):
             z_limit = values["z_limit_um"]
             self.z_limit_enabled.setChecked(z_limit is not None)
             self.z_limit_um.setValue(0 if z_limit is None else z_limit)
+        if "pl_map_retract_um" in values:
+            retract = values["pl_map_retract_um"]
+            self.retract_enabled.setChecked(retract is not None)
+            if retract is not None:
+                self.pl_map_retract_um.setValue(retract)
         if "send_error_reports" in values:
             self.send_error_reports.setCurrentIndex(
                 _TRISTATE.index(values["send_error_reports"])

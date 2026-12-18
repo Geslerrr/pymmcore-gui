@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -9,6 +11,9 @@ import numpy as np
 
 if TYPE_CHECKING:
     from useq import MDAEvent, MDASequence
+
+# How often a PL map is saved to disk while it is recorded, in seconds.
+FLUSH_INTERVAL_S = 30.0
 
 
 class HDF5MDAWriter:
@@ -222,7 +227,11 @@ class HDF5MDAWriter:
 
 
 class HDF5PLMapWriter:
-    """Append one sample-plane PL map to an HDF5 file."""
+    """Append one sample-plane PL map to an HDF5 file.
+
+    What was written is saved to disk every `FLUSH_INTERVAL_S` seconds. If the program
+    is stopped from outside, only the spectra since then are lost.
+    """
 
     def __init__(
         self,
@@ -253,8 +262,10 @@ class HDF5PLMapWriter:
         self._data: h5py.Dataset | None = None
         self._valid: h5py.Dataset | None = None
         self._background_number: h5py.Dataset | None = None
+        self._saturated: h5py.Dataset | None = None
         self._records: h5py.Dataset | None = None
         self._wavelengths: np.ndarray | None = None
+        self._last_flush = 0.0
 
     def start(
         self,
@@ -286,7 +297,7 @@ class HDF5PLMapWriter:
         map_group.attrs["status"] = "acquiring"
         map_group.attrs["mode"] = f"sample_{self.inner_name}"
         map_group.attrs["background"] = _latest_matching_background(
-            entry, self.spectro_shape, spectrum.size
+            entry, self.spectro_shape, spectrum.size, self.metadata.get("exposure_ms")
         )
         metadata_group = map_group.create_group("metadata")
         metadata_group.create_dataset(
@@ -335,6 +346,14 @@ class HDF5PLMapWriter:
             chunks=(1, 1),
             fillvalue=-1,
         )
+        # Spectra whose strongest peak is cut off, because the spectrometer was full
+        self._saturated = data_group.create_dataset(
+            "saturated",
+            shape=shape[:-1],
+            dtype=np.bool_,
+            chunks=(1, 1),
+            fillvalue=False,
+        )
         axes = map_group.create_group("axes")
         for name, coords in (("x_um", self.x_um), ("y_um", self.y_um)):
             dataset = axes.create_dataset(name, data=coords)
@@ -343,6 +362,7 @@ class HDF5PLMapWriter:
         if sensitivity is not None:
             factor = axes.create_dataset("intensity_factor", data=sensitivity)
             factor.attrs["usage"] = "corrected = (spectra - background) * factor"
+        self._flush()
 
     def write(
         self,
@@ -354,12 +374,14 @@ class HDF5PLMapWriter:
         spectro_position: tuple[float, float],
         event: MDAEvent,
         background_index: tuple[int, int] | None = None,
+        saturated: bool = False,
     ) -> None:
         """Write a spectrum and its dual-stage coordinates.
 
         `spectro_index` / `spectro_position` refer to the inner scan stage.
         `background_index` is the spectro grid index whose background applies;
-        it defaults to `spectro_index`.
+        it defaults to `spectro_index`.  `saturated` tells whether the spectrometer
+        was full in any of the scans.
         """
         if self._data is None or self._valid is None or self._records is None:
             raise RuntimeError("PL map writer has not been started")
@@ -391,9 +413,12 @@ class HDF5PLMapWriter:
         )
         if self._background_number is not None:
             self._background_number[index] = number
+        if self._saturated is not None:
+            self._saturated[index] = saturated
         record = {
             "index": dict(event.index),
             "background_number": number,
+            "saturated": saturated,
             "event": event,
             "sample_position_um": sample_position,
             f"{self.inner_name}_position_um": spectro_position,
@@ -401,6 +426,14 @@ class HDF5PLMapWriter:
         }
         self._records.resize((len(self._records) + 1,))
         self._records[-1] = json.dumps(record, default=_json_default)
+        if time.monotonic() - self._last_flush > FLUSH_INTERVAL_S:
+            self._flush()
+
+    def _flush(self) -> None:
+        """Save everything to disk, so that it can be read after a crash."""
+        if self._file is not None:
+            self._file.flush()
+        self._last_flush = time.monotonic()
 
     def close(self, status: str = "complete", error: str | None = None) -> None:
         """Flush and close the map file with its final acquisition status."""
@@ -417,6 +450,7 @@ class HDF5PLMapWriter:
         self._data = None
         self._valid = None
         self._background_number = None
+        self._saturated = None
         self._records = None
 
 
@@ -680,12 +714,20 @@ def background_number(
 
 
 def _latest_matching_background(
-    entry: h5py.Group, spectro_shape: tuple[int, int] | None, n_pixels: int
+    entry: h5py.Group,
+    spectro_shape: tuple[int, int] | None,
+    n_pixels: int,
+    exposure_ms: float | None = None,
 ) -> str:
-    """Return the path of the newest complete background fitting this map, or ''."""
+    """Return the path of the newest complete background fitting this map, or ''.
+
+    One with the same integration time is preferred. If there is none, the newest one
+    with any other integration time is returned.
+    """
     backgrounds = entry.get("backgrounds")
     if backgrounds is None or spectro_shape is None:
         return ""
+    other = ""
     expected = (int(spectro_shape[0]) * int(spectro_shape[1]), int(n_pixels))
     for name in sorted(backgrounds, reverse=True):
         group = backgrounds[name]
@@ -698,8 +740,19 @@ def _latest_matching_background(
             and shape_attr is not None
             and tuple(int(v) for v in shape_attr) == tuple(spectro_shape)
         ):
-            return str(group.name)
-    return ""
+            if exposure_ms is None or _has_exposure(group, exposure_ms):
+                return str(group.name)
+            other = other or str(group.name)
+    return other
+
+
+def _has_exposure(group: h5py.Group, exposure_ms: float) -> bool:
+    """Return whether a background was recorded with an integration time."""
+    try:
+        exposure = json.loads(group["metadata/summary_json"][()])["exposure_ms"]
+        return math.isclose(exposure, exposure_ms, rel_tol=1e-6)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _create_spectral_axis(

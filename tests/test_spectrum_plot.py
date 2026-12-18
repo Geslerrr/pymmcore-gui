@@ -445,26 +445,30 @@ def test_intensity_correction(
     assert preview.axes.get_ylabel() == "Intensity"
 
 
+@pytest.mark.parametrize("camera", [CCS100, CCT11], ids=["CCS100", "CCT11"])
 def test_camera_corrects_the_intensity_itself(
     qtbot: QtBot,
     mmcore: CMMCorePlus,
     settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
     calibration_folder: Path,
+    camera: dict,
 ) -> None:
-    properties = {**CCS100, "AmplitudeCorrection": "Off"}
+    properties = {**camera, "AmplitudeCorrection": "Off"}
     spectrometer = _Spectrometer(mmcore, monkeypatch, properties)
     settings.accumulation_number = 5
     preview = SpectrumPlotPreview(mmcore)
     qtbot.addWidget(preview)
-    preview.append(DIM)
     preview._intensity.click()
+    preview.append(DIM)
     np.testing.assert_allclose(_shown(preview), DIM[0] * FACTORS)
 
     # not multiplied twice, and not added to the spectrum from before
     spectrometer.report("AmplitudeCorrection", "On")
     preview.append(DIM)
     np.testing.assert_allclose(_shown(preview), DIM[0])
+    spectrometer.report("DarkCorrection", "On")
+    spectrometer.report("DarkCorrection", "Off")
     assert preview._intensity.isChecked() and not preview._intensity.isEnabled()
     assert preview.axes.get_ylabel() == "Corrected intensity"
 

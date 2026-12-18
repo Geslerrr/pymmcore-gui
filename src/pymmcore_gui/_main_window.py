@@ -201,6 +201,7 @@ class MicroManagerGUI(QMainWindow):
         self._mmc.events.systemConfigurationLoaded.connect(
             self._on_system_config_loaded
         )
+        self._mmc.events.propertyChanged.connect(self._on_property_changed)
 
         self._viewers_manager = NDVViewersManager(self, self._mmc)
         self._viewers_manager.mdaViewerCreated.connect(self._on_mda_viewer_created)
@@ -447,6 +448,13 @@ class MicroManagerGUI(QMainWindow):
         else:
             settings.last_config = None
         settings.flush()
+
+    def _on_property_changed(self, device: str, prop: str, value: str) -> None:
+        if prop == "Overexposed" and value == "1":
+            self.nm.show_warning_message(
+                f"{device} has been overexposed for more than 2 s. "
+                "Shorten the exposure or reduce the light."
+            )
 
     def _add_toolbar(self, name: str, tb_entry: ToolDictValue) -> None:
         if callable(tb_entry):

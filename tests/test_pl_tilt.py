@@ -342,6 +342,41 @@ def test_tilt_check_tells_if_focus_z_could_not_be_moved_back() -> None:
     assert scope.piezo == 40  # the piezo is moved back all the same
 
 
+def test_refocus() -> None:
+    scope = _Microscope(50.0, (0.5, -0.2))
+    result = scope.check().run()
+    assert result.refocused_um is None
+    for moved in (4.0, 1.5):
+        # the sample drifts, and the stage is not at the center
+        scope.height += moved
+        scope.xy = (7.0, 7.0)
+        before, scope.measured = result.plane, 0
+        result = scope.check().refocus(result)
+        assert scope.measured == 101 + 2
+        assert scope.xy == (0, 0)
+        assert result.plane.z(0, 0) == pytest.approx(scope.height, abs=0.1)
+        assert scope.piezo == result.plane.z(0, 0)
+        assert (result.plane.slope_x, result.plane.slope_y) == (
+            before.slope_x,
+            before.slope_y,
+        )
+    assert result.refocused_um == pytest.approx(5.5, abs=0.1)
+    assert not scope.focus_moves
+
+
+def test_refocus_without_focus() -> None:
+    scope = _Microscope(50.0)
+    result = scope.check().run()
+    scope.height = 200.0  # out of reach
+    with pytest.raises(NoFocusError):
+        scope.check().refocus(result)
+    assert scope.piezo == result.plane.z(0, 0)
+    scope.measured = 0
+    with pytest.raises(TiltCheckCanceled):
+        scope.check(canceled=lambda: scope.measured > 10).refocus(result)
+    assert scope.piezo == result.plane.z(0, 0)
+
+
 def test_tilt_check_needs_a_fine_sweep() -> None:
     with pytest.raises(ValueError, match="must be smaller"):
         _Microscope().check(sweep_step_um=20)

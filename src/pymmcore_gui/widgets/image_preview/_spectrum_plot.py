@@ -370,7 +370,11 @@ class SpectrumPlotPreview(ImagePreviewBase):
         elif on:
             self._dark_ended_timer.stop()
         self._dark.setChecked(on)
-        if not on and self._camera_has("InternalShutter"):
+        if (
+            not on
+            and self._camera_has("InternalShutter")
+            and not self._camera_corrects  # it subtracts the dark level by itself
+        ):
             self._intensity.setChecked(False)  # see _on_intensity_clicked
         # don't add up spectra with and without dark correction
         self._spectra.clear()

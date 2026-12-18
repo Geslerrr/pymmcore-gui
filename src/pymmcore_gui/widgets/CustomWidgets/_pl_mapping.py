@@ -5,7 +5,10 @@ import logging
 import math
 import re
 import threading
-from dataclasses import asdict, dataclass, replace
+import time
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -15,7 +18,14 @@ from useq import GridWidthHeight, MDAEvent, MDASequence
 
 from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
-from pymmcore_gui._qt.QtCore import QThread, QTimer, Signal
+from pymmcore_gui._qt.QtCore import (
+    QEvent,
+    QSignalBlocker,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,17 +34,52 @@ from pymmcore_gui._qt.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from pymmcore_gui._settings import Settings, settings_events
 from pymmcore_gui._stage_guard import GuardedCore
+from pymmcore_gui.widgets.CustomWidgets._pl_exposure import (
+    ExposureSearch,
+    ExposureSearchCanceled,
+    FoundExposure,
+    SpectrumLevel,
+    format_power,
+    measuring_points,
+    parse_powers,
+    peak_level,
+)
+from pymmcore_gui.widgets.CustomWidgets._pl_queue import (
+    OBJECTIVE_GROUPS,
+    LightState,
+    MapOutcome,
+    MapSetup,
+    PowerStep,
+    QueueGroup,
+    SetupCanceled,
+    SetupResults,
+    StagePositions,
+    Task,
+    check_disk_space,
+    check_output,
+    current_objective,
+    describe_queue,
+    go_to_setup,
+    keep_awake,
+    queue_tasks,
+    step_seconds,
+    summarize,
+)
 from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
     PL_STAGES_GROUP,
     POSITION_TOLERANCE_UM,
@@ -54,10 +99,22 @@ from pymmcore_gui.widgets.CustomWidgets._pl_tilt import (
     check_points,
     piezo_z_range,
 )
+from pymmcore_gui.widgets.CustomWidgets._pl_time import (
+    PIEZO_MOVE_S,
+    MapSize,
+    MapTimes,
+    TimeLeft,
+    Timing,
+    axis_count,
+    focus_count,
+    format_duration,
+    format_end,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
+    from pymmcore_gui._qt.QtCore import QObject
     from pymmcore_gui._qt.QtGui import QCloseEvent
 
 logger = logging.getLogger(__name__)
@@ -77,6 +134,13 @@ class ScanArea:
     # Backlash take-up: how far the stage goes past a position to always reach it
     # from the same direction. 0 moves straight there.
     take_up_um: float = 0.0
+
+    @property
+    def points(self) -> int:
+        """Number of positions of the scan."""
+        return axis_count(self.width_um, self.step_um) * axis_count(
+            self.height_um, self.step_um
+        )
 
     @property
     def approach(self) -> tuple[int, int]:
@@ -111,6 +175,11 @@ class PLMapConfig:
     focus_z_stage: str = ""
     # Tilt of the sample to correct with the piezo Z; None to leave the focus alone.
     tilt: TiltResult | None = None
+    # Centers of the two scans; None to use the positions where the stages are.
+    sample_center_um: tuple[float, float] | None = None
+    inner_center_um: tuple[float, float] | None = None
+    # More to save with the map, for example its place in a queue.
+    extra_metadata: Mapping[str, object] = field(default_factory=dict)
 
     @property
     def uses_piezo(self) -> bool:
@@ -255,12 +324,26 @@ def _camera_metadata(mmc: CMMCorePlus) -> dict[str, object]:
     }
 
 
-def _acquire_spectrum(mmc: CMMCorePlus, integrated_scans: int) -> np.ndarray:
-    """Snap and sum `integrated_scans` spectra at the current positions."""
+def _full_scale(mmc: CMMCorePlus) -> float:
+    """Return the highest value that a pixel of the camera can have."""
+    return float(2 ** int(mmc.getImageBitDepth()) - 1)
+
+
+def _acquire_spectrum(
+    mmc: CMMCorePlus, integrated_scans: int, levels: list[float] | None = None
+) -> np.ndarray:
+    """Snap and sum `integrated_scans` spectra at the current positions.
+
+    The height of the strongest peak of every single scan is added to `levels`, as a
+    fraction of the full scale. The sum does not show whether a scan was saturated.
+    """
+    full_scale = 0.0 if levels is None else _full_scale(mmc)
     spectrum_sum: np.ndarray | None = None
     for _ in range(max(1, integrated_scans)):
         mmc.snapImage()
         frame = np.asarray(mmc.getImage(), dtype=np.float64)
+        if levels is not None:
+            levels.append(peak_level(frame, full_scale))
         spectrum_sum = frame.copy() if spectrum_sum is None else spectrum_sum + frame
     assert spectrum_sum is not None
     return spectrum_sum
@@ -279,6 +362,8 @@ _MAGNIFICATION_RE = re.compile(
     re.IGNORECASE,
 )
 _EXCITATION_POWER_PROPERTY = "PowerSetpoint"
+# Output that a laser measures itself, if it can (like the Coherent Cube).
+_EXCITATION_OUTPUT_PROPERTY = "PowerReadback"
 
 
 def _objective_label(mmc: CMMCorePlus) -> str:
@@ -295,7 +380,8 @@ def _objective_label(mmc: CMMCorePlus) -> str:
                 if prop.casefold() == "label" and "objective" in device.casefold():
                     return value
                 if prop.casefold() == "state" and "objective" in device.casefold():
-                    return str(mmc.getStateLabel(device, int(value)))
+                    # (this preset is selected, so the turret is in that state)
+                    return str(mmc.getStateLabel(device))
             # Some configurations use the objective label itself as the preset.
             if _MAGNIFICATION_RE.search(preset):
                 return preset
@@ -327,27 +413,107 @@ def _magnification_from_label(label: str) -> float:
     return magnification
 
 
+def _power_property(mmc: CMMCorePlus, device: str) -> str:
+    """Return the name of the power property, as the excitation device spells it."""
+    for name in mmc.getDevicePropertyNames(device):
+        if str(name).casefold() == _EXCITATION_POWER_PROPERTY.casefold():
+            return str(name)
+    raise ValueError(
+        f"Excitation device {device!r} has no {_EXCITATION_POWER_PROPERTY!r} property"
+    )
+
+
 def _excitation_properties(mmc: CMMCorePlus, device: str) -> tuple[dict[str, str], str]:
     """Snapshot excitation device properties and return its configured power."""
+    power_property = _power_property(mmc, device)
     properties: dict[str, str] = {}
     for name in mmc.getDevicePropertyNames(device):
         key = str(name)
         properties[key] = str(mmc.getProperty(device, key))
-    power_property = _EXCITATION_POWER_PROPERTY.casefold()
-    power = next(
-        (
-            value
-            for name, value in properties.items()
-            if name.casefold() == power_property
-        ),
-        None,
-    )
-    if power is None:
+    return properties, properties[power_property]
+
+
+def _check_powers(mmc: CMMCorePlus, device: str, powers: Sequence[float]) -> None:
+    """Raise ValueError if the excitation device can't be set to one of the powers."""
+    name = _power_property(mmc, device)
+    if not mmc.hasPropertyLimits(device, name):
+        return
+    low = float(mmc.getPropertyLowerLimit(device, name))
+    high = float(mmc.getPropertyUpperLimit(device, name))
+    if bad := [power for power in powers if not low <= power <= high]:
         raise ValueError(
-            f"Excitation device {device!r} has no "
-            f"{_EXCITATION_POWER_PROPERTY!r} property"
+            f"{device} can't be set to {', '.join(map(format_power, bad))}: its range "
+            f"is {low:g} to {format_power(high)}"
         )
-    return properties, power
+
+
+def _get_power(mmc: CMMCorePlus, device: str) -> float:
+    """Return the power that the excitation device is set to."""
+    name = _power_property(mmc, device)
+    # An answer that got lost on the serial port reads as 0, so try more than once
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.1)
+        if power := float(mmc.getProperty(device, name)):
+            return power
+    return 0.0
+
+
+def _set_power(mmc: CMMCorePlus, device: str, power: float) -> None:
+    """Set the excitation power, and check that the device accepted it.
+
+    The Coherent Cube does not report an error if it ignores a power.
+    """
+    name = _power_property(mmc, device)
+    mmc.setProperty(device, name, _format_number(power))
+    mmc.waitForDevice(device)
+    actual = 0.0
+    for attempt in range(5):  # see `_get_power`
+        if attempt:
+            time.sleep(0.1)
+        actual = float(mmc.getProperty(device, name))
+        if abs(actual - power) <= 0.1 * power:
+            return
+    raise ValueError(
+        f"{device} is set to {format_power(actual)} instead of {format_power(power)}"
+    )
+
+
+def _output_problem(mmc: CMMCorePlus, device: str, power: float) -> str:
+    """Return a message if a laser is on, but its output is far below its setpoint.
+
+    Return "" if it is all right, or if the device can't tell.
+    """
+    if (
+        not mmc.hasProperty(device, _EXCITATION_OUTPUT_PROPERTY)
+        or mmc.getDeviceType(device) != DeviceType.Shutter
+        or not mmc.getShutterOpen(device)
+    ):
+        return ""
+    output = 0.0
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.1)
+        output = float(mmc.getProperty(device, _EXCITATION_OUTPUT_PROPERTY))
+        if output >= 0.7 * power:
+            return ""
+    return (
+        f"{device} measures an output of only {format_power(output)}, but is set to "
+        f"{format_power(power)}"
+    )
+
+
+def _switch_excitation_off(mmc: CMMCorePlus, device: str) -> None:
+    """Switch the excitation off, e.g. at the end of a queue.
+
+    If the device is a shutter it is closed, which switches a Coherent laser off.
+    Otherwise its power is set to the lowest value.
+    """
+    if mmc.getDeviceType(device) == DeviceType.Shutter:
+        mmc.setShutterOpen(device, False)
+        mmc.waitForDevice(device)
+    else:
+        _DarkExcitation(mmc, device, _power_property(mmc, device)).apply("")
 
 
 class _DarkExcitation:
@@ -422,13 +588,8 @@ def record_dark_spectrum(mmc: CMMCorePlus, camera: str, excitation: str) -> str:
     dark: _DarkExcitation | None = None
     try:
         if excitation:
-            properties, power = _excitation_properties(mmc, excitation)
-            power_property = next(
-                name
-                for name in properties
-                if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
-            )
-            dark = _DarkExcitation(mmc, excitation, power_property)
+            _, power = _excitation_properties(mmc, excitation)
+            dark = _DarkExcitation(mmc, excitation, _power_property(mmc, excitation))
             dark.apply(power)
         mmc.setProperty(camera, "DarkCorrection", "On")  # returns once it is recorded
     except Exception as exc:
@@ -437,6 +598,29 @@ def record_dark_spectrum(mmc: CMMCorePlus, camera: str, excitation: str) -> str:
         if dark is not None:
             errors += dark.restore()
     return "; ".join(errors)
+
+
+def _dark_correction(mmc: CMMCorePlus) -> bool | None:
+    """Return whether the camera corrects for its dark spectrum, or None if it can't."""
+    camera = str(mmc.getCameraDevice())
+    if not mmc.hasProperty(camera, "DarkCorrection"):
+        return None
+    return str(mmc.getProperty(camera, "DarkCorrection")) == "On"
+
+
+def _restore_dark_correction(mmc: CMMCorePlus, on: bool | None, excitation: str) -> str:
+    """Switch the dark correction on or off, if it isn't already.
+
+    The CCS100 switches it off when the integration time changes, as it needs a new
+    dark spectrum then.  Return a message about what failed, or "".
+    """
+    if on is None or _dark_correction(mmc) in (None, on):
+        return ""
+    camera = str(mmc.getCameraDevice())
+    if on:
+        return record_dark_spectrum(mmc, camera, excitation)
+    mmc.setProperty(camera, "DarkCorrection", "Off")
+    return ""
 
 
 def _format_number(value: float) -> str:
@@ -536,7 +720,7 @@ def _plan_scan(mmc: CMMCorePlus, cfg: PLMapConfig) -> _ScanPlan:
         magnification = _magnification_from_label(objective_label)
         inner_scale = magnification
     if cfg.moves_sample:
-        sample_xy = mmc.getXYPosition(cfg.sample_stage)
+        sample_xy = cfg.sample_center_um or mmc.getXYPosition(cfg.sample_stage)
         sample_center = (float(sample_xy[0]), float(sample_xy[1]))
     else:
         # The sample stage stays put; its position is only recorded.
@@ -546,7 +730,7 @@ def _plan_scan(mmc: CMMCorePlus, cfg: PLMapConfig) -> _ScanPlan:
             else None
         )
         sample_center = fixed_xy if fixed_xy is not None else (0.0, 0.0)
-    inner_xy = mmc.getXYPosition(inner_stage)
+    inner_xy = cfg.inner_center_um or mmc.getXYPosition(inner_stage)
     inner_center = (float(inner_xy[0]), float(inner_xy[1]))
     spectro_center: tuple[float, float] | None = inner_center
     if piezo_mode:
@@ -584,20 +768,28 @@ class _PiezoFocus:
         self._last: float | None = None
         self._start = float(mmc.getPosition(stage))
 
-    def check(self, corners: list[tuple[float, float]]) -> None:
-        """Raise ValueError if the focus is out of reach anywhere on the map."""
+    def check(self, corners: list[tuple[float, float]]) -> str:
+        """Raise ValueError if the focus is out of reach anywhere on the map.
+
+        After refocusing, when nobody can do anything about it, only return a message:
+        part of the map is a little out of focus then.
+        """
         low, high = self._tilt.piezo_z_range_um
         heights = [self._tilt.plane.z(x, y) for x, y in corners]
-        if min(heights) < low - 1e-6 or max(heights) > high + 1e-6:
-            raise ValueError(
-                f"The tilt correction needs piezo Z positions from {min(heights):.2f} "
-                f"to {max(heights):.2f} µm, outside its range of {low:g} to {high:g} "
-                "µm. Check the tilt again"
-            )
+        if min(heights) >= low - 1e-6 and max(heights) <= high + 1e-6:
+            return ""
+        message = (
+            f"The tilt correction needs piezo Z positions from {min(heights):.2f} "
+            f"to {max(heights):.2f} µm, outside its range of {low:g} to {high:g} µm"
+        )
+        if self._tilt.refocused_um is None:
+            raise ValueError(f"{message}. Check the tilt again")
+        return message
 
     def move(self, position: tuple[float, float]) -> float:
         """Focus at a sample-plane position. Return the piezo Z position."""
-        z = self._tilt.plane.z(*position)
+        low, high = self._tilt.piezo_z_range_um
+        z = min(max(self._tilt.plane.z(*position), low), high)
         if self._last is None or abs(z - self._last) > 1e-3:
             move_z(self._mmc, self._stage, z, stepper=False)
             self._last = z
@@ -613,6 +805,40 @@ class _PiezoFocus:
             logger.exception("Could not return stage %r", self._stage)
 
 
+def _tilt_check(
+    mmc: CMMCorePlus,
+    cfg: PLMapConfig,
+    plan: _ScanPlan,
+    mover: StageMover,
+    *,
+    points: list[tuple[float, float]],
+    z_range: tuple[float, float],
+    sweep_step_um: float,
+    integrated_scans: int,
+    progress: Callable[[int, int], None],
+    canceled: Callable[[], bool],
+) -> TiltCheck:
+    """Return a tilt check that uses the stages of a map and its spectrometer."""
+    return TiltCheck(
+        TiltStages(
+            move_xy=mover.move,
+            get_piezo_z=lambda: float(mmc.getPosition(cfg.piezo_z_stage)),
+            move_piezo_z=lambda z: move_z(mmc, cfg.piezo_z_stage, z, stepper=False),
+            get_focus_z=lambda: float(mmc.getPosition(cfg.focus_z_stage)),
+            move_focus_z=lambda z: move_z(mmc, cfg.focus_z_stage, z, stepper=True),
+            measure=lambda: float(_acquire_spectrum(mmc, integrated_scans).sum()),
+        ),
+        points=points,
+        corners=plan.corners(),
+        center=plan.sample_center,
+        z_range=z_range,
+        sweep_step_um=sweep_step_um,
+        focus_sign=focus_direction(mmc, cfg.piezo_z_stage, cfg.focus_z_stage),
+        progress=progress,
+        canceled=canceled,
+    )
+
+
 class _PLMapWorker(QThread):
     """Acquire a two-stage PL scan and write its sample-plane map."""
 
@@ -620,12 +846,16 @@ class _PLMapWorker(QThread):
     statusChanged = Signal(str)
     failed = Signal(str)
     warning = Signal(str)
+    timed = Signal(object)
+    """Emitted at the end with the `MapTimes`."""
 
     def __init__(self, mmc: CMMCorePlus, config: PLMapConfig) -> None:
         super().__init__()
         self._mmc = mmc
         self._config = config
         self._cancel = threading.Event()
+        self.peak = 0.0
+        """Strongest peak of all scans so far, as a fraction of the full scale."""
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -686,7 +916,8 @@ class _PLMapWorker(QThread):
             sensitivity = _wavelength_calibration.sensitivity_table(self._mmc)
             if cfg.tilt is not None:
                 focus = _PiezoFocus(self._mmc, cfg.piezo_z_stage, cfg.tilt)
-                focus.check(plan.corners())
+                if message := focus.check(plan.corners()):
+                    self.warning.emit(message)
             metadata = {
                 "sample_name": cfg.sample_name,
                 "note": cfg.note,
@@ -713,6 +944,7 @@ class _PLMapWorker(QThread):
                 "inner_take_up_um": inner_area.take_up_um,
                 "piezo_z_stage": cfg.piezo_z_stage if cfg.tilt else "",
                 "tilt_correction": cfg.tilt.metadata() if cfg.tilt else None,
+                **cfg.extra_metadata,
             }
             if piezo_mode:
                 metadata["piezo_stage"] = inner_stage
@@ -735,6 +967,9 @@ class _PLMapWorker(QThread):
                 sensitivity,
             )
             done = 0
+            saturated = 0
+            times = MapTimes()
+            started = time.perf_counter()
             sample_mover = StageMover(
                 self._mmc,
                 cfg.sample_stage,
@@ -759,7 +994,10 @@ class _PLMapWorker(QThread):
                     break
                 if cfg.moves_sample:
                     start_positions[sample_mover] = sample_center
+                    before = time.perf_counter()
                     sample_mover.move(sample_px, sample_py)
+                    times.sample_s += time.perf_counter() - before
+                    times.sample_moves += 1
                 for py, px, inner_px, inner_py in _scan_order(
                     inner_x,
                     inner_y,
@@ -779,7 +1017,14 @@ class _PLMapWorker(QThread):
                         position_metadata["piezo_z_um"] = focus.move(
                             plan.position((sample_px, sample_py), (inner_px, inner_py))
                         )
-                    spectrum_sum = _acquire_spectrum(self._mmc, integrated_scans)
+                    levels: list[float] = []
+                    before = time.perf_counter()
+                    spectrum_sum = _acquire_spectrum(
+                        self._mmc, integrated_scans, levels
+                    )
+                    times.scan_s += time.perf_counter() - before
+                    self.peak = max(self.peak, *levels)
+                    saturated += max(levels) >= 1
                     event = MDAEvent(
                         index={
                             "sample_y": sy,
@@ -802,11 +1047,20 @@ class _PLMapWorker(QThread):
                         spectro_position=(inner_px, inner_py),
                         event=event,
                         background_index=(0, 0) if piezo_mode else None,
+                        saturated=max(levels) >= 1,
                     )
                     done += 1
                     self.progressChanged.emit(done, total)
                 if current_status == "canceled":
                     break
+            times.spectra = done
+            times.total_s = time.perf_counter() - started
+            self.timed.emit(times)
+            if saturated:
+                self.warning.emit(
+                    f"{saturated} of {done} spectra are saturated. Use a shorter "
+                    "integration time"
+                )
         except Exception as exc:
             current_status = "error"
             error = str(exc)
@@ -856,11 +1110,7 @@ class _PLBackgroundWorker(QThread):
             excitation_properties, excitation_power = _excitation_properties(
                 self._mmc, cfg.excitation_device
             )
-            power_property = next(
-                name
-                for name in excitation_properties
-                if name.casefold() == _EXCITATION_POWER_PROPERTY.casefold()
-            )
+            power_property = _power_property(self._mmc, cfg.excitation_device)
             integrated_scans = max(1, int(cfg.integrated_scans))
             piezo_mode = cfg.uses_piezo
             points: list[tuple[int, int, float, float]]
@@ -870,7 +1120,9 @@ class _PLBackgroundWorker(QThread):
                 points = [(0, 0, x0, y0)]
                 spectro_shape = (1, 1)
             else:
-                spectro_xy = self._mmc.getXYPosition(cfg.spectro_stage)
+                spectro_xy = cfg.inner_center_um or self._mmc.getXYPosition(
+                    cfg.spectro_stage
+                )
                 spectro_center = (float(spectro_xy[0]), float(spectro_xy[1]))
                 spectro_x, spectro_y = scan_axes(cfg.spectro_area, spectro_center)
                 spectro_shape = (len(spectro_y), len(spectro_x))
@@ -912,6 +1164,7 @@ class _PLBackgroundWorker(QThread):
                 ),
                 "spectro_area": None if piezo_mode else asdict(cfg.spectro_area),
                 "spectro_grid_shape": spectro_shape,
+                **cfg.extra_metadata,
             }
             writer = HDF5PLBackgroundWriter(
                 cfg.output_path, spectro_shape=spectro_shape, metadata=metadata
@@ -1001,27 +1254,15 @@ class _PLTiltCheckWorker(QThread):
             plan = _plan_scan(mmc, cfg)
             low, high, _ = piezo_z_range(mmc, cfg.piezo_z_stage, self._z_range_fallback)
             mmc.setExposure(cfg.exposure_ms)
-            check = TiltCheck(
-                TiltStages(
-                    move_xy=mover.move,
-                    get_piezo_z=lambda: float(mmc.getPosition(cfg.piezo_z_stage)),
-                    move_piezo_z=lambda z: move_z(
-                        mmc, cfg.piezo_z_stage, z, stepper=False
-                    ),
-                    get_focus_z=lambda: float(mmc.getPosition(cfg.focus_z_stage)),
-                    move_focus_z=lambda z: move_z(
-                        mmc, cfg.focus_z_stage, z, stepper=True
-                    ),
-                    measure=lambda: float(
-                        _acquire_spectrum(mmc, cfg.integrated_scans).sum()
-                    ),
-                ),
+            check = _tilt_check(
+                mmc,
+                cfg,
+                plan,
+                mover,
                 points=check_points(plan.sample_x, plan.sample_y, self._pattern),
-                corners=plan.corners(),
-                center=plan.sample_center,
                 z_range=(low, high),
                 sweep_step_um=self._sweep_step,
-                focus_sign=focus_direction(mmc, cfg.piezo_z_stage, cfg.focus_z_stage),
+                integrated_scans=cfg.integrated_scans,
                 progress=self.progressChanged.emit,
                 canceled=self._cancel.is_set,
             )
@@ -1047,12 +1288,520 @@ class _PLTiltCheckWorker(QThread):
             self.statusChanged.emit(status)
 
 
+def _exposure_limits(mmc: CMMCorePlus, longest_ms: float) -> tuple[float, float]:
+    """Return the shortest and the longest integration time that may be used."""
+    camera = str(mmc.getCameraDevice())
+    low, high = 0.01, longest_ms
+    if mmc.hasProperty(camera, "Exposure") and mmc.hasPropertyLimits(
+        camera, "Exposure"
+    ):
+        low = max(low, float(mmc.getPropertyLowerLimit(camera, "Exposure")))
+        high = min(high, float(mmc.getPropertyUpperLimit(camera, "Exposure")))
+    if high < low:
+        raise ValueError(
+            f"The longest integration time must be at least {low:g} ms for {camera}"
+        )
+    return low, high
+
+
+@dataclass(frozen=True)
+class FoundTimes:
+    """Result of a `_PLExposureWorker`."""
+
+    times: tuple[FoundExposure, ...]
+    """One per power, from the lowest to the highest."""
+    brightest_um: tuple[float, float]
+    """Position at which they were found."""
+    light: LightState
+    """Shutters during the search, so that the maps get the same light."""
+    dark_correction: bool | None
+    """Whether the spectrometer corrected for its dark spectrum before the search."""
+
+
+class _PLExposureWorker(QThread):
+    """Find the integration time that each excitation power needs.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        The core to use.
+    config : PLMapConfig
+        Settings of the map. Its integration time is tried first.
+    powers : Sequence[float] | None
+        Excitation powers, or None for the one that is set now.
+    target : float
+        Wanted height of the strongest peak, as a fraction of the full scale.
+    longest_ms : float
+        Longest integration time to use.
+    wait_s : float
+        Time that the laser gets to become stable after its power was changed.
+    """
+
+    progressChanged = Signal(int, int)
+    statusChanged = Signal(str)
+    failed = Signal(str)
+    warning = Signal(str)
+    found = Signal(object)
+    """Emitted with the `FoundTimes` if the search succeeds."""
+
+    def __init__(
+        self,
+        mmc: CMMCorePlus,
+        config: PLMapConfig,
+        *,
+        powers: Sequence[float] | None,
+        target: float,
+        longest_ms: float,
+        wait_s: float,
+    ) -> None:
+        super().__init__()
+        self._mmc = mmc
+        self._config = config
+        self._powers = None if powers is None else sorted(powers)
+        self._target = target
+        self._longest = longest_ms
+        self._wait = wait_s
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        status = "complete"
+        result: FoundTimes | None = None
+        # What to do at the end to leave everything as it was, last change first.
+        undo: list[Callable[[], object]] = []
+        try:
+            result = self._search(undo)
+        except ExposureSearchCanceled:
+            status = "canceled"
+        except Exception as exc:
+            status = "error"
+            self.failed.emit(str(exc))
+        finally:
+            for step in reversed(undo):
+                try:
+                    step()
+                except Exception as exc:
+                    # A map must not start in the wrong state.
+                    logger.exception("Could not restore the state before the search")
+                    if status != "error":
+                        status = "error"
+                        self.failed.emit(str(exc))
+            if result is not None and status == "complete":
+                self.found.emit(result)
+            self.statusChanged.emit(status)
+
+    def _search(self, undo: list[Callable[[], object]]) -> FoundTimes:
+        mmc, cfg, device = self._mmc, self._config, self._config.excitation_device
+        plan = _plan_scan(mmc, cfg)
+        limits = _exposure_limits(mmc, self._longest)
+        full_scale = _full_scale(mmc)
+        light = LightState.read(mmc)
+        light.require(device)
+        dark = _dark_correction(mmc)
+        power_before = _get_power(mmc, device)
+        if self._powers is not None:
+            _check_powers(mmc, device, self._powers)
+
+        if cfg.moves_sample:
+            points = measuring_points(plan.sample_x, plan.sample_y)
+            stage, area, center = cfg.sample_stage, cfg.sample_area, plan.sample_center
+        else:
+            points = measuring_points(plan.inner_x, plan.inner_y)
+            stage, area, center = plan.inner_stage, plan.inner_area, plan.inner_center
+        mover = StageMover(
+            mmc,
+            stage,
+            take_up_um=area.take_up_um,
+            approach=area.approach,
+            stepper=cfg.moves_sample,
+        )
+        focus: _PiezoFocus | None = None
+        if cfg.tilt is not None:
+            focus = _PiezoFocus(mmc, cfg.piezo_z_stage, cfg.tilt)
+            undo.append(focus.restore)
+
+        exposure_before = float(mmc.getExposure())
+
+        def restore_dark_correction() -> None:
+            # changing the integration time may have switched it off
+            if message := _restore_dark_correction(mmc, dark, device):
+                self.warning.emit(f"The dark correction is off now: {message}")
+
+        undo.append(restore_dark_correction)
+        undo.append(lambda: mmc.setExposure(exposure_before))
+        if self._powers is not None:
+            undo.append(lambda: _set_power(mmc, device, power_before))
+        undo.append(lambda: mover.move(*center))
+
+        def move(point: tuple[float, float]) -> None:
+            mover.move(*point)
+            if focus is not None:
+                focus.move(point)
+
+        def set_power(power: float) -> None:
+            _set_power(mmc, device, power)
+            if self._cancel.wait(self._wait):
+                raise ExposureSearchCanceled
+            if message := _output_problem(mmc, device, power):
+                self.warning.emit(message)
+
+        exposure = -1.0
+
+        def measure(exposure_ms: float) -> SpectrumLevel:
+            nonlocal exposure
+            if exposure_ms != exposure:
+                mmc.setExposure(exposure_ms)
+                exposure = exposure_ms
+            before = time.perf_counter()
+            mmc.snapImage()
+            frame = np.asarray(mmc.getImage())
+            seconds = time.perf_counter() - before
+            return SpectrumLevel(peak_level(frame, full_scale), seconds)
+
+        search = ExposureSearch(
+            move=move,
+            set_power=set_power,
+            measure=measure,
+            points=points,
+            powers=[None] if self._powers is None else self._powers,
+            start_ms=cfg.exposure_ms,
+            limits_ms=limits,
+            target=self._target,
+            progress=self.progressChanged.emit,
+            canceled=self._cancel.is_set,
+        )
+        times = search.run()
+        return FoundTimes(tuple(times), search.brightest, light, dark)
+
+
+# Time limit for device moves while a queue runs.  The default of 5 s is too short for
+# long moves of a stage, or to turn the objectives.
+QUEUE_TIMEOUT_MS = 60_000
+
+
+class _QueueCanceled(Exception):
+    """The queue was canceled."""
+
+
+class _PLQueueWorker(QThread):
+    """Record the maps of one or more setups, without anybody watching.
+
+    If a map fails, the next one is still recorded.  Only if a setup can't be reached
+    the queue stops, as the objective could be anywhere then.  The excitation is
+    switched off at the end in any case.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        The core to use.
+    setups : Sequence[MapSetup]
+        What to record.
+    retract_um : float | None
+        How far to lower Focus Z before the objective is changed (see `go_to_setup`).
+        None to record the only setup where the stages are now.
+    done : Collection[tuple[int, int]]
+        The (setup, step) of maps to leave out.
+    """
+
+    progressChanged = Signal(int, int)
+    """Progress of the current task."""
+    taskStarted = Signal(object)
+    """Emitted with a `Task` when it starts."""
+    mapChanged = Signal(int, int, object)
+    """Emitted with the setup, the step, and the `MapOutcome` so far."""
+    timed = Signal(object)
+    """Emitted with the `MapTimes` of every map."""
+    statusChanged = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        mmc: CMMCorePlus,
+        setups: Sequence[MapSetup],
+        *,
+        retract_um: float | None,
+        done: Collection[tuple[int, int]] = (),
+    ) -> None:
+        super().__init__()
+        if retract_um is None and len(setups) != 1:
+            raise ValueError("Set how far to lower Focus Z to change the objective")
+        self._mmc = mmc
+        self._setups = list(setups)
+        self._retract = retract_um
+        self._done = set(done)
+        self.tasks = queue_tasks(setups, done=self._done, move=retract_um is not None)
+        """Everything there is to do, in order."""
+        self._cancel = threading.Event()
+        self._current: _PLMapWorker | _PLBackgroundWorker | None = None
+        self._started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        if (current := self._current) is not None:
+            current.cancel()
+
+    def run(self) -> None:
+        mmc = self._mmc
+        status = "complete"
+        errors: list[str] = []
+        timeout_ms = int(mmc.getTimeoutMs())
+        powers: dict[str, float] = {}  # of each laser, before the queue
+        try:
+            mmc.setTimeoutMs(max(timeout_ms, QUEUE_TIMEOUT_MS))
+            for setup in self._setups:
+                laser = setup.config.excitation_device
+                powers[laser] = _get_power(mmc, laser)
+            self._record_all()
+        except _QueueCanceled:
+            status = "canceled"
+        except Exception as exc:
+            logger.exception("The queue stopped")
+            errors.append(str(exc))
+        finally:
+            errors += self._switch_light_off()
+            for laser, power in powers.items():
+                if mmc.getDeviceType(laser) != DeviceType.Shutter:
+                    continue  # the lowest power is what keeps it off
+                try:
+                    _set_power(mmc, laser, power)
+                except Exception as exc:
+                    logger.exception("Could not set the power of %r back", laser)
+                    errors.append(str(exc))
+            mmc.setTimeoutMs(timeout_ms)
+            if errors:
+                status = "error"
+                self.failed.emit("; ".join(errors))
+            self.statusChanged.emit(status)
+
+    def _record_all(self) -> None:
+        focus_z: float | None = None  # where the current objective is in focus
+        for number, setup in enumerate(self._setups):
+            steps = [
+                step
+                for step in range(len(setup.steps))
+                if (number, step) not in self._done
+            ]
+            if not steps:
+                continue
+            if self._retract is not None:
+                self._start(Task(number, -1, "setup"))
+                self._switch_light_off()
+                self._go_to(setup, self._retract, focus_z)
+                focus_z = setup.positions.focus_z
+            tilt = setup.config.tilt
+            for step in steps:
+                tilt = self._record(number, step, tilt)
+
+    def _switch_light_off(self) -> list[str]:
+        """Switch all light off that is used for the maps. Return what failed."""
+        devices = dict.fromkeys(
+            device
+            for setup in self._setups
+            for device in (setup.config.excitation_device, *sorted(setup.light.on()))
+        )
+        errors: list[str] = []
+        for device in devices:
+            try:
+                _switch_excitation_off(self._mmc, device)
+            except Exception as exc:
+                logger.exception("Could not switch %r off", device)
+                errors.append(f"Could not switch {device} off: {exc}")
+        return errors
+
+    def _go_to(self, setup: MapSetup, retract_um: float, focus_z: float | None) -> None:
+        try:
+            go_to_setup(
+                self._mmc,
+                setup,
+                retract_um=retract_um,
+                from_focus_z=focus_z,
+                canceled=self._cancel.is_set,
+            )
+        except SetupCanceled:
+            raise _QueueCanceled from None
+        except Exception as exc:
+            raise RuntimeError(
+                f"The queue stopped because {setup.name} could not be set up: {exc}. "
+                "Check the objective and Focus Z before you go on"
+            ) from exc
+
+    def _start(self, task: Task) -> None:
+        if self._cancel.is_set():
+            raise _QueueCanceled
+        self.taskStarted.emit(task)
+
+    def _wait(self, seconds: float) -> None:
+        if self._cancel.wait(seconds):
+            raise _QueueCanceled
+
+    def _record(
+        self, number: int, index: int, tilt: TiltResult | None
+    ) -> TiltResult | None:
+        """Record one map. Return the tilt of the sample, as it was refocused."""
+        setup, step = self._setups[number], self._setups[number].steps[index]
+        notes: list[str] = []
+
+        def report(status: str, *more: str) -> None:
+            text = ". ".join([*more, *notes])
+            self.mapChanged.emit(number, index, MapOutcome(status, text))  # type: ignore[arg-type]
+
+        report("running")
+        try:
+            self._start(Task(number, index, "focus"))
+            self._light(setup, step, notes)
+            if tilt is not None:
+                tilt = self._refocus(setup, step, tilt, notes)
+
+            config = self._map_config(number, index, tilt)
+            self._start(Task(number, index, "background"))
+            self._mmc.setExposure(step.exposure_ms)
+            if message := _restore_dark_correction(
+                self._mmc, setup.dark_correction, config.excitation_device
+            ):
+                notes.append(f"No dark correction: {message}")
+            background = _PLBackgroundWorker(self._mmc, config)
+            if error := self._run(background, notes):
+                notes.append(f"No background: {error}")
+            # the excitation was off for the background
+            self._light(setup, step, notes)
+
+            self._start(Task(number, index, "map"))
+            worker = _PLMapWorker(self._mmc, config)
+            error = self._run(worker, notes)
+        except _QueueCanceled:
+            report("canceled")
+            raise
+        except Exception as exc:
+            logger.exception("Map %s of setup %s failed", index + 1, number + 1)
+            report("error", str(exc))
+            return tilt
+        if error:
+            report("error", error)
+        else:
+            report("complete", f"Strongest peak at {worker.peak:.0%}")
+        return tilt
+
+    def _light(self, setup: MapSetup, step: PowerStep, notes: list[str]) -> None:
+        """Light the sample with the power of a map, and wait until it is stable."""
+        device = setup.config.excitation_device
+        # the power first: the laser may be off, with a much higher power set
+        _set_power(self._mmc, device, step.power)
+        setup.light.apply(self._mmc)
+        self._wait(setup.wait_s)
+        if (message := _output_problem(self._mmc, device, step.power)) and (
+            message not in notes
+        ):
+            notes.append(message)
+
+    def _refocus(
+        self, setup: MapSetup, step: PowerStep, tilt: TiltResult, notes: list[str]
+    ) -> TiltResult:
+        """Find the focus again at the center of the map."""
+        mmc, config = self._mmc, self._map_config_base(setup)
+        plan = _plan_scan(mmc, config)
+        low, _ = _exposure_limits(mmc, step.exposure_ms)
+        mmc.setExposure(max(low, step.focus_exposure_ms))
+        check = _tilt_check(
+            mmc,
+            config,
+            plan,
+            StageMover(
+                mmc,
+                config.sample_stage,
+                take_up_um=config.sample_area.take_up_um,
+                approach=config.sample_area.approach,
+            ),
+            points=[plan.sample_center],
+            z_range=tilt.piezo_z_range_um,
+            sweep_step_um=setup.sweep_step_um,
+            integrated_scans=1,
+            progress=self.progressChanged.emit,
+            canceled=self._cancel.is_set,
+        )
+        try:
+            return check.refocus(tilt)
+        except TiltCheckCanceled:
+            raise _QueueCanceled from None
+        except ValueError as exc:
+            logger.warning("Could not refocus: %s", exc)
+            notes.append("The focus was not found, so the last one was kept")
+            return tilt
+
+    @staticmethod
+    def _map_config_base(setup: MapSetup) -> PLMapConfig:
+        """Return the settings of a setup, with the positions where it was made."""
+        positions = setup.positions
+        inner = positions.piezo_xy if setup.config.uses_piezo else positions.spectro_xy
+        return replace(
+            setup.config,
+            sample_center_um=positions.sample_xy,
+            inner_center_um=inner,
+        )
+
+    def _map_config(
+        self, number: int, index: int, tilt: TiltResult | None
+    ) -> PLMapConfig:
+        """Return the settings of one map."""
+        setup, step = self._setups[number], self._setups[number].steps[index]
+        maps = [(n, i) for n, s in enumerate(self._setups) for i in range(len(s.steps))]
+        return replace(
+            self._map_config_base(setup),
+            exposure_ms=step.exposure_ms,
+            tilt=tilt,
+            extra_metadata={
+                "queue": {
+                    "started": self._started_at,
+                    "map": maps.index((number, index)) + 1,
+                    "maps": len(maps),
+                    "excitation_powers": [s.power for s in setup.steps],
+                    "expected_peak_level": step.level,
+                }
+            },
+        )
+
+    def _run(self, worker: _PLMapWorker | _PLBackgroundWorker, notes: list[str]) -> str:
+        """Run a worker in this thread. Return an error message, or ""."""
+        direct = Qt.ConnectionType.DirectConnection
+        errors: list[str] = []
+        statuses: list[str] = []
+        worker.progressChanged.connect(self.progressChanged.emit, direct)
+        worker.failed.connect(errors.append, direct)
+        worker.statusChanged.connect(statuses.append, direct)
+        if isinstance(worker, _PLMapWorker):
+            worker.warning.connect(notes.append, direct)
+            worker.timed.connect(self.timed.emit, direct)
+        self._current = worker
+        if self._cancel.is_set():
+            worker.cancel()
+        try:
+            worker.run()
+        finally:
+            self._current = None
+        if statuses[-1:] == ["canceled"]:
+            raise _QueueCanceled
+        return "; ".join(errors) or (
+            "" if statuses == ["complete"] else "Unknown error"
+        )
+
+
+# How often the time that is left, or the time at which a map would end, is updated.
+_CLOCK_RUNNING_MS = 1000
+_CLOCK_IDLE_MS = 30_000
+
 PARAMETERS_FORMAT = "pymmcore-gui/pl-map-parameters"
 PARAMETERS_VERSION = 1
 _ANCHORS: tuple[str, ...] = get_args(Anchor)
 _MODES: tuple[str, ...] = get_args(MapMode)
 _SCAN_KEYS = ("sample_scan", "spectro_scan", "piezo_scan")
-_TEXT_KEYS = ("excitation_device", "sample_name", "note", "output_path")
+_TEXT_KEYS = (
+    "excitation_device",
+    "sample_name",
+    "note",
+    "output_path",
+    "sweep_powers",
+)
 
 
 def _positive_number(value: object, where: str) -> float:
@@ -1125,14 +1874,23 @@ def parse_parameters(data: object) -> dict[str, Any]:
         if isinstance(scans, bool) or not isinstance(scans, int) or scans < 1:
             raise ValueError(f"integrated_scans must be an integer >= 1, not {scans!r}")
         result["integrated_scans"] = scans
-    if "tilt_correction" in data:
-        if not isinstance(data["tilt_correction"], bool):
-            raise ValueError("tilt_correction must be true or false")
-        result["tilt_correction"] = data["tilt_correction"]
-    if "focus_sweep_step_um" in data:
-        result["focus_sweep_step_um"] = _positive_number(
-            data["focus_sweep_step_um"], "focus_sweep_step_um"
+    for key in ("tilt_correction", "power_sweep"):
+        if key in data:
+            if not isinstance(data[key], bool):
+                raise ValueError(f"{key} must be true or false")
+            result[key] = data[key]
+    for key in ("focus_sweep_step_um", "longest_exposure_ms"):
+        if key in data:
+            result[key] = _positive_number(data[key], key)
+    if "power_wait_s" in data:
+        result["power_wait_s"] = _nonnegative_number(
+            data["power_wait_s"], "power_wait_s"
         )
+    if "target_level_percent" in data:
+        level = _positive_number(data["target_level_percent"], "target_level_percent")
+        if not 10 <= level <= 90:
+            raise ValueError("target_level_percent must be between 10 and 90")
+        result["target_level_percent"] = round(level)
     for key in _TEXT_KEYS:
         if key in data:
             result[key] = _text(data[key], key)
@@ -1292,11 +2050,211 @@ class _TiltGroup(QGroupBox):
         self.sweep_step.valueChanged.connect(self.changed)
 
 
-_Worker = _PLMapWorker | _PLBackgroundWorker | _PLTiltCheckWorker
+@dataclass(frozen=True)
+class _Conditions:
+    """What the integration times depend on."""
+
+    light: tuple[object, ...]
+    """Objective, excitation device and spectrometer."""
+    scan: tuple[object, ...]
+    """Where to look for the brightest position, and which times are wanted."""
+    others: frozenset[str] | None = None
+    """Other light sources that are on. None if that was not read."""
+    positions: StagePositions | None = None
+    """None if they were not read."""
+
+    def fit(self, now: _Conditions) -> bool:
+        """Return whether a time that was found under these conditions fits now."""
+        return (
+            self.light == now.light
+            and self.scan == now.scan
+            and (None in (self.others, now.others) or self.others == now.others)
+            and (
+                self.positions is None
+                or now.positions is None
+                or self.positions.near(now.positions)
+            )
+        )
+
+
+@dataclass(frozen=True)
+class _KnownTime:
+    """Integration time of one excitation power."""
+
+    step: PowerStep
+    conditions: _Conditions
+    by_hand: bool = False
+    """Whether the user typed it. It is used until the objective or laser changes."""
+
+
+class _SweepGroup(QGroupBox):
+    """Excitation powers of a sweep, and settings to find the integration times."""
+
+    changed = Signal()
+    """Emitted when a setting changes."""
+    timeTyped = Signal(float, float)
+    """Emitted with a power and the time in ms typed for it, or 0 if it is no time."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Power sweep and automatic integration time", parent)
+        self.times: dict[float, _KnownTime] = {}
+        """The last integration time that was found or typed for each power."""
+        self.found_text = ""
+        """Where the integration times were found, to show it."""
+        self.enabled = QCheckBox("Record one map per excitation power", self)
+        self.enabled.setToolTip(
+            "The maps are recorded one after the other, from the lowest to the "
+            "highest power, each with its own background.\nThe integration time of "
+            "every power is found before the first map starts."
+        )
+        self.powers = QLineEdit(self)
+        self.powers.setPlaceholderText("0.1, 0.5, 1, 5")
+        self.powers.setToolTip(
+            "Values for the PowerSetpoint of the excitation device (mW for Coherent "
+            "lasers)"
+        )
+        self.wait = QDoubleSpinBox(self)
+        self.wait.setRange(0.0, 3600.0)
+        self.wait.setDecimals(1)
+        self.wait.setValue(10.0)
+        self.wait.setToolTip(
+            "Time that the laser gets to become stable after its power was changed, "
+            "or after it was switched on"
+        )
+        self.target = QSpinBox(self)
+        self.target.setRange(10, 90)
+        self.target.setValue(60)
+        self.target.setToolTip(
+            "How high the strongest peak should be, compared with the highest value "
+            "that the spectrometer can measure"
+        )
+        self.longest = QDoubleSpinBox(self)
+        self.longest.setRange(0.01, 1_000_000.0)
+        self.longest.setDecimals(2)
+        self.longest.setValue(10_000.0)
+        self.longest.setToolTip(
+            "Used where the signal is too weak to reach the target level"
+        )
+        self.table = QTableWidget(0, 3, self)
+        self.table.setHorizontalHeaderLabels(
+            ["Power (mW)", "Integration time (ms)", "Strongest peak"]
+        )
+        self.table.setToolTip(
+            "Integration times are found when they are needed. You can also type them."
+        )
+        # (an empty header counts as False)
+        if (header := self.table.verticalHeader()) is not None:
+            header.hide()
+        if (header := self.table.horizontalHeader()) is not None:
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setMinimumHeight(self.table.fontMetrics().lineSpacing() * 10)
+        self.find_button = QPushButton("Find integration time", self)
+        self.find_button.setToolTip(
+            "Compare the corners, edges and center of the scan area, and find the "
+            "integration time that reaches the target level at the brightest one"
+        )
+        self.result = QLabel(self)
+        self.result.setWordWrap(True)
+
+        layout = QFormLayout(self)
+        layout.addRow(self.enabled)
+        layout.addRow("Excitation powers (mW)", self.powers)
+        layout.addRow("Wait after a power change (s)", self.wait)
+        layout.addRow("Target level (%)", self.target)
+        layout.addRow("Longest integration time (ms)", self.longest)
+        layout.addRow(self.table)
+        layout.addRow(self.find_button, self.result)
+        self.enabled.toggled.connect(self._on_toggled)
+        self.enabled.toggled.connect(self.changed)
+        self.powers.textChanged.connect(self.changed)
+        self.wait.valueChanged.connect(self.changed)
+        self.target.valueChanged.connect(self.changed)
+        self.longest.valueChanged.connect(self.changed)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self._on_toggled(False)
+
+    def power_list(self) -> list[float]:
+        """Return the powers, lowest first. Raise ValueError if there are none."""
+        if powers := parse_powers(self.powers.text()):
+            return powers
+        raise ValueError(
+            "Type the excitation powers of the sweep, for example 0.1, 0.5, 1, 5"
+        )
+
+    def known(self, now: _Conditions) -> dict[float, PowerStep]:
+        """Return the integration times that can be used now, for each power."""
+        return {
+            power: time.step
+            for power, time in self.times.items()
+            if (
+                time.conditions.light == now.light
+                if time.by_hand
+                else time.conditions.fit(now)
+            )
+        }
+
+    def forget_found(self) -> None:
+        """Forget all integration times that were not typed by hand."""
+        self.times = {p: time for p, time in self.times.items() if time.by_hand}
+        self.found_text = ""
+
+    def show_times(self, known: Mapping[float, PowerStep]) -> None:
+        """Show the powers, and the integration times that can be used now."""
+        text = self.found_text
+        powers: list[float] = []
+        if self.enabled.isChecked():
+            try:
+                powers = self.power_list()
+            except ValueError as exc:
+                text = str(exc)
+        self.result.setText(text)
+        blocker = QSignalBlocker(self.table)
+        self.table.setRowCount(len(powers))
+        for row, power in enumerate(powers):
+            step = known.get(power)
+            texts = [f"{power:g}", "", ""]
+            if step is not None:
+                level = "by hand" if step.level is None else f"{step.level:.0%}"
+                texts[1:] = [f"{step.exposure_ms:g}", level]
+            for column, cell in enumerate(texts):
+                item = self.table.item(row, column)
+                if item is None:
+                    item = QTableWidgetItem()
+                    if column != 1:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    self.table.setItem(row, column, item)
+                item.setText(cell)
+        blocker.unblock()
+
+    def _on_toggled(self, enabled: bool) -> None:
+        self.powers.setEnabled(enabled)
+        self.table.setVisible(enabled)
+        self.find_button.setText(f"Find integration time{'s' if enabled else ''}")
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        power = self.power_list()[item.row()]
+        try:
+            exposure = float(item.text().replace(",", "."))
+        except ValueError:
+            exposure = 0.0
+        self.timeTyped.emit(power, exposure if math.isfinite(exposure) else 0.0)
+
+
+_Worker = (
+    _PLMapWorker
+    | _PLBackgroundWorker
+    | _PLTiltCheckWorker
+    | _PLExposureWorker
+    | _PLQueueWorker
+)
 
 
 class PLMappingWidget(QWidget):
-    """Configure and run nested Sample/Spectro photoluminescence mapping."""
+    """Configure and run nested Sample/Spectro photoluminescence mapping.
+
+    With a power sweep, one map is recorded for every excitation power. Such sweeps can
+    also be put in a queue, to record them with several objectives in one go.
+    """
 
     def __init__(
         self,
@@ -1310,10 +2268,22 @@ class PLMappingWidget(QWidget):
         # Last tilt check and what it was made for (see `_tilt_key`).
         self._tilt: tuple[tuple[object, ...], TiltResult] | None = None
         self._tilt_key_pending: tuple[object, ...] = ()
-        # Map to start once the running tilt check is complete.
-        self._map_after_check: PLMapConfig | None = None
+        # Light with which integration times were found, and the conditions then.
+        self._light: tuple[_Conditions, LightState] | None = None
+        self._conditions_pending: _Conditions | None = None
+        # What to do once the running worker is complete.
+        self._next: Callable[[], None] | None = None
+        self._acquiring = False
         self._task = "Mapping"
-        self._warning = ""
+        self._warnings: list[str] = []
+        # What is recorded now, and how long that takes.
+        self._results: list[SetupResults] = []
+        self._part: Task | None = None
+        self._single: tuple[MapSize, float] | None = None
+        self._left: TimeLeft | None = None
+        self._timing = Timing(Settings.instance().pl_map_timing)
+        self._watched_window: QWidget | None = None
+        self._restoring = True  # until the widget is complete
         self.mode = QComboBox(self)
         self.mode.addItem("Sample + Spectro", "spectro")
         self.mode.addItem("Sample + Piezo (high accuracy)", "piezo")
@@ -1331,6 +2301,9 @@ class PLMappingWidget(QWidget):
             "Piezo scan", self, width_um=1.0, height_um=1.0, step_um=0.1
         )
         self.tilt_group = _TiltGroup(self)
+        self.sweep_group = _SweepGroup(self)
+        self.queue_group = QueueGroup(self)
+        self.queue_group.set_timing(self._timing)
         self.excitation = QComboBox(self)
         self.sample_name = QLineEdit(self)
         self.sample_name.setPlaceholderText("P2137")
@@ -1339,6 +2312,10 @@ class PLMappingWidget(QWidget):
         self.exposure.setDecimals(2)
         self.exposure.setValue(float(self._mmc.getExposure()))
         self.exposure.setSuffix(" ms")
+        self.exposure.setToolTip(
+            "Used for single maps, for backgrounds and for tilt checks. In a power "
+            "sweep every power has its own."
+        )
         self.integrated_scans = QSpinBox(self)
         self.integrated_scans.setRange(1, 100_000)
         self.integrated_scans.setValue(
@@ -1364,6 +2341,8 @@ class PLMappingWidget(QWidget):
             "Save the current scan parameters to a JSON file.\nSet such a file in "
             "Settings > Default PL map parameters to load it on every startup."
         )
+        self.time_label = QLabel(self)
+        self.time_label.setWordWrap(True)
         self.progress = QProgressBar(self)
         self.status = QLabel("Ready", self)
         self.status.setWordWrap(True)
@@ -1394,15 +2373,22 @@ class PLMappingWidget(QWidget):
         layout.addWidget(self.spectro_group)
         layout.addWidget(self.piezo_group)
         layout.addWidget(self.tilt_group)
+        layout.addWidget(self.sweep_group)
         layout.addLayout(form)
         layout.addLayout(buttons)
+        layout.addWidget(self.time_label)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
+        layout.addWidget(self.queue_group)
 
         self.browse_button.clicked.connect(self._choose_path)
         self.start_button.clicked.connect(self.start_mapping)
         self.background_button.clicked.connect(self.get_background)
         self.tilt_group.check_button.clicked.connect(lambda: self.check_tilt())
+        self.sweep_group.find_button.clicked.connect(lambda: self.find_times())
+        self.sweep_group.timeTyped.connect(self._on_time_typed)
+        self.queue_group.add_button.clicked.connect(lambda: self.add_to_queue())
+        self.queue_group.start_button.clicked.connect(lambda: self.start_queue())
         self.cancel_button.clicked.connect(self.cancel_mapping)
         self.import_button.clicked.connect(lambda: self.import_parameters())
         self.export_button.clicked.connect(lambda: self.export_parameters())
@@ -1411,10 +2397,13 @@ class PLMappingWidget(QWidget):
         # Excitation device to select once it is loaded.
         self._preferred_excitation = ""
         self.excitation.activated.connect(self._on_excitation_chosen)
-        self._mmc.events.systemConfigurationLoaded.connect(self.refresh_devices)
+        self._mmc.events.systemConfigurationLoaded.connect(self._on_config_loaded)
         self._mmc.events.configDefined.connect(self._on_config_changed)
         self._mmc.events.configDeleted.connect(self._on_config_changed)
         self._mmc.events.configGroupDeleted.connect(self._on_config_changed)
+        self._mmc.events.configSet.connect(self._on_preset_selected)
+        if isinstance(self._mmc, GuardedCore):
+            self._mmc.guard_signals.homed.connect(self._on_homed)
         settings_events().changed.connect(self._on_settings_changed)
         self.refresh_devices()
 
@@ -1424,24 +2413,31 @@ class PLMappingWidget(QWidget):
         self._flush_timer.setSingleShot(True)
         self._flush_timer.setInterval(500)
         self._flush_timer.timeout.connect(lambda: Settings.instance().flush())
-        self._restoring = True
         try:
             self._load_startup_parameters()
         finally:
             self._restoring = False
-        self.mode.currentIndexChanged.connect(self._remember_parameters)
-        for group in (
-            self.sample_group,
-            self.spectro_group,
-            self.piezo_group,
-            self.tilt_group,
+        for changed in (
+            self.mode.currentIndexChanged,
+            self.sample_group.changed,
+            self.spectro_group.changed,
+            self.piezo_group.changed,
+            self.tilt_group.changed,
+            self.sweep_group.changed,
+            self.exposure.valueChanged,
+            self.integrated_scans.valueChanged,
         ):
-            group.changed.connect(self._remember_parameters)
-        self.exposure.valueChanged.connect(self._remember_parameters)
-        self.integrated_scans.valueChanged.connect(self._remember_parameters)
+            changed.connect(self._remember_parameters)
+            changed.connect(self._update_time)
         self.sample_name.textChanged.connect(self._remember_parameters)
         self.note.textChanged.connect(self._remember_parameters)
         self.path.textChanged.connect(self._remember_parameters)
+        # Keeps the time left, or the time at which a map would end, up to date.
+        self._clock = QTimer(self)
+        self._clock.setInterval(_CLOCK_IDLE_MS)
+        self._clock.timeout.connect(self._update_time)
+        self._clock.start()
+        self._update_time()
 
     def refresh_devices(self, *_: object) -> None:
         """Refresh stages and excitation choices after hardware config changes."""
@@ -1501,6 +2497,7 @@ class PLMappingWidget(QWidget):
                 tilt.z_range.setText(str(exc))
         else:
             tilt.z_range.setText("")
+        self._update_time()
 
     @staticmethod
     def _z_range_fallback() -> tuple[float, float]:
@@ -1519,6 +2516,37 @@ class PLMappingWidget(QWidget):
     def _on_excitation_chosen(self, *_: object) -> None:
         self._preferred_excitation = self.excitation.currentText()
         self._remember_parameters()
+        self._update_time()
+
+    def _on_preset_selected(self, group: str, *_: object) -> None:
+        # While a queue runs, this may be called in its thread
+        if group in OBJECTIVE_GROUPS and not self._acquiring:
+            self._update_time()
+
+    def _on_config_loaded(self) -> None:
+        self._forget_positions("a config file was loaded")
+        self.refresh_devices()
+
+    def _on_homed(self, stage: str) -> None:
+        self._forget_positions(f"{stage} was homed")
+
+    def _forget_positions(self, reason: str) -> None:
+        """Forget what relies on stage positions, which may mean another place now.
+
+        Going to a stored Focus Z position could drive the objective into the sample.
+        """
+        if self._acquiring:
+            self.cancel_mapping()
+        self._tilt = None
+        self._light = None
+        self.tilt_group.result.setText("Not checked")
+        self.sweep_group.forget_found()
+        if self.queue_group.results:
+            self.queue_group.clear()
+            message = f"The queue was emptied, because {reason}"
+            self._warnings.append(message)  # shown again if a worker is canceled
+            self.status.setText(message)
+        self._update_time()
 
     # ----------------------------- parameters -----------------------------
 
@@ -1533,6 +2561,11 @@ class PLMappingWidget(QWidget):
             "piezo_scan": self.piezo_group.parameters(),
             "tilt_correction": self.tilt_group.enabled.isChecked(),
             "focus_sweep_step_um": self.tilt_group.sweep_step.value(),
+            "power_sweep": self.sweep_group.enabled.isChecked(),
+            "sweep_powers": self.sweep_group.powers.text(),
+            "power_wait_s": self.sweep_group.wait.value(),
+            "target_level_percent": self.sweep_group.target.value(),
+            "longest_exposure_ms": self.sweep_group.longest.value(),
             "exposure_ms": self.exposure.value(),
             "integrated_scans": self.integrated_scans.value(),
             "excitation_device": (
@@ -1563,6 +2596,16 @@ class PLMappingWidget(QWidget):
             self.tilt_group.enabled.setChecked(params["tilt_correction"])
         if "focus_sweep_step_um" in params:
             self.tilt_group.sweep_step.setValue(params["focus_sweep_step_um"])
+        if "power_sweep" in params:
+            self.sweep_group.enabled.setChecked(params["power_sweep"])
+        if "sweep_powers" in params:
+            self.sweep_group.powers.setText(params["sweep_powers"])
+        if "power_wait_s" in params:
+            self.sweep_group.wait.setValue(params["power_wait_s"])
+        if "target_level_percent" in params:
+            self.sweep_group.target.setValue(params["target_level_percent"])
+        if "longest_exposure_ms" in params:
+            self.sweep_group.longest.setValue(params["longest_exposure_ms"])
         if "exposure_ms" in params:
             self.exposure.setValue(params["exposure_ms"])
         if "integrated_scans" in params:
@@ -1681,10 +2724,10 @@ class PLMappingWidget(QWidget):
         if path:
             self.path.setText(path)
 
-    def _configuration(self, *, acquire: bool = True) -> PLMapConfig:
+    def _configuration(self, *, light: bool = True, save: bool = True) -> PLMapConfig:
         """Return the current settings. Raise ValueError if they are not complete.
 
-        If not `acquire`, what is needed only to save spectra may be missing.
+        The excitation device is needed only if `light`, the output file if `save`.
         """
         mode = self.current_mode()
         stages = read_pl_stages(self._mmc)
@@ -1694,10 +2737,10 @@ class PLMappingWidget(QWidget):
             stages.require("sample_xy", "piezo_xy")
         else:
             stages.require("piezo_xy")
-        if acquire and not self.excitation.currentText():
+        if light and not self.excitation.currentText():
             raise ValueError("Select an excitation device")
         output = self.path.text().strip()
-        if acquire and not output:
+        if save and not output:
             raise ValueError("Choose an HDF5 output file")
         if Path(output).suffix.casefold() != ".h5":
             output += ".h5"
@@ -1727,31 +2770,488 @@ class PLMappingWidget(QWidget):
             self.tilt_group.enabled.isChecked() and self.current_mode() != "piezo_only"
         )
 
-    def start_mapping(self) -> None:
-        """Validate settings and begin a background acquisition."""
-        try:
-            config = self._configuration()
-            if self._uses_tilt():
-                tilt = self._valid_tilt(config)
-                if tilt is None:
-                    self._start_tilt_check(config)
-                    self._map_after_check = config
-                    return
-                config = replace(config, tilt=tilt)
-        except (ValueError, FileExistsError) as exc:
-            self.status.setText(str(exc))
-            return
-        self._start_map(config)
+    # -------------------------------- actions --------------------------------
 
-    def _start_map(self, config: PLMapConfig) -> None:
-        self._start_worker(_PLMapWorker(self._mmc, config), config, "Mapping")
+    def start_mapping(self) -> None:
+        """Record a map with the current settings, or one per power of the sweep."""
+        self._attempt(lambda: self._prepare(self._start_map))
+
+    def _start_map(self, config: PLMapConfig, steps: tuple[PowerStep, ...]) -> None:
+        if steps:
+            results = [SetupResults(self._setup(config, steps))]
+            self._start_queue_worker(results, config, "Mapping")
+        else:
+            self._start_worker(_PLMapWorker(self._mmc, config), config, "Mapping")
 
     def check_tilt(self) -> None:
         """Measure the tilt of the sample over the scan area."""
+        self._attempt(
+            lambda: self._start_tilt_check(self._configuration(light=False, save=False))
+        )
+
+    def find_times(self) -> None:
+        """Find the integration time of the current power, or of all in the sweep."""
+
+        def find(config: PLMapConfig) -> None:
+            group = self.sweep_group
+            sweep = group.enabled.isChecked()
+            self._find_times(config, group.power_list() if sweep else None)
+
+        self._attempt(lambda: self._with_tilt(self._configuration(save=False), find))
+
+    def _attempt(self, action: Callable[[], None]) -> None:
+        """Do what the user asked for, or say why that is not possible."""
+        self._next = None
+        self._warnings = []
+        self._go_on(action)
+
+    def _go_on(self, action: Callable[[], None]) -> None:
         try:
-            self._start_tilt_check(self._configuration(acquire=False))
-        except ValueError as exc:
+            action()
+        except (ValueError, OSError, RuntimeError) as exc:
             self.status.setText(str(exc))
+
+    # -------------------- what has to be known before a map --------------------
+
+    def _prepare(
+        self, then: Callable[[PLMapConfig, tuple[PowerStep, ...]], None]
+    ) -> None:
+        """Call `then` with the settings, and with every map of the power sweep.
+
+        The tilt is checked and the integration times are found before that, unless
+        they are known.  Without a power sweep, there are no steps.
+        """
+        config = self._configuration()
+        if self.sweep_group.enabled.isChecked():
+            powers = self.sweep_group.power_list()
+            _check_powers(self._mmc, config.excitation_device, powers)
+        self._with_tilt(config, lambda config: self._with_times(config, then))
+
+    def _with_tilt(
+        self, config: PLMapConfig, then: Callable[[PLMapConfig], None]
+    ) -> None:
+        """Call `then` with the tilt in the settings, if it has to be corrected."""
+        if not self._uses_tilt():
+            then(config)
+        elif (tilt := self._valid_tilt(config)) is not None:
+            then(replace(config, tilt=tilt))
+        else:
+            self._start_tilt_check(config)
+
+            def go_on() -> None:
+                assert self._tilt is not None
+                then(replace(config, tilt=self._tilt[1]))
+
+            self._next = go_on
+
+    def _with_times(
+        self,
+        config: PLMapConfig,
+        then: Callable[[PLMapConfig, tuple[PowerStep, ...]], None],
+    ) -> None:
+        """Call `then` with the power and the integration time of every map."""
+        group = self.sweep_group
+        if not group.enabled.isChecked():
+            then(config, ())
+            return
+        powers = group.power_list()
+        known = group.known(self._conditions(config, read=True))
+
+        def go_on() -> None:
+            steps = (known.get(power) or group.times[power].step for power in powers)
+            then(config, tuple(steps))
+
+        if missing := [power for power in powers if power not in known]:
+            self._find_times(config, missing)
+            self._next = go_on
+        else:
+            go_on()
+
+    def _find_times(self, config: PLMapConfig, powers: Sequence[float] | None) -> None:
+        group = self.sweep_group
+        worker = _PLExposureWorker(
+            self._mmc,
+            config,
+            powers=powers,
+            target=group.target.value() / 100,
+            longest_ms=group.longest.value(),
+            wait_s=group.wait.value(),
+        )
+        worker.found.connect(self._on_times_found)
+        self._conditions_pending = self._conditions(config, read=True)
+        self._start_worker(worker, config, "Integration time search")
+
+    def _on_times_found(self, found: FoundTimes) -> None:
+        conditions, group = self._conditions_pending, self.sweep_group
+        assert conditions is not None
+        self._light = (conditions, found.light)
+        x, y = found.brightest_um
+        group.found_text = f"Found at X {x:.1f}, Y {y:.1f} µm"
+        camera = str(self._mmc.getCameraDevice())
+        # the longest one last, as it tells most about how long a spectrum takes
+        for item in sorted(found.times, key=lambda item: item.exposure_ms):
+            self._timing.learn_scan(camera, item.exposure_ms, item.seconds_per_scan)
+            if item.power is None:
+                self.exposure.setValue(item.exposure_ms)
+                group.found_text = (
+                    f"{item.exposure_ms:g} ms, strongest peak at {item.level:.0%}. "
+                    f"{group.found_text}"
+                )
+            else:
+                step = PowerStep(
+                    item.power, item.exposure_ms, item.level, item.seconds_per_scan
+                )
+                group.times[item.power] = _KnownTime(step, conditions)
+        if min(item.level for item in found.times) < group.target.value() / 200:
+            group.found_text += ". The signal is weak"
+
+    def _on_time_typed(self, power: float, exposure_ms: float) -> None:
+        """Use the integration time that the user typed, or forget it if it is none."""
+        times = self.sweep_group.times
+        times.pop(power, None)
+        with suppress(ValueError):
+            if exposure_ms > 0:
+                conditions = self._conditions(self._configuration(save=False))
+                step = PowerStep(power, exposure_ms)
+                times[power] = _KnownTime(step, conditions, by_hand=True)
+        self._update_time()
+
+    def _conditions(self, config: PLMapConfig, *, read: bool = False) -> _Conditions:
+        """Return what the integration times depend on.
+
+        Unless `read`, what has to be read from the devices is left out.
+        """
+        mmc, group = self._mmc, self.sweep_group
+        light = (
+            current_objective(mmc, cached=not read),
+            config.excitation_device,
+            str(mmc.getCameraDevice()),
+        )
+        scan = (
+            self._uses_tilt(),
+            config.sample_area if config.moves_sample else config.piezo_area,
+            group.target.value(),
+            group.longest.value(),
+        )
+        if not read:
+            return _Conditions(light, scan)
+        return _Conditions(
+            light,
+            scan,
+            LightState.read(mmc).on() - {config.excitation_device},
+            StagePositions.read(mmc, read_pl_stages(mmc)),
+        )
+
+    def _setup(self, config: PLMapConfig, steps: tuple[PowerStep, ...]) -> MapSetup:
+        """Return the maps to record where the stages are now.
+
+        Raise an error if anything would keep them from being recorded later, when
+        nobody is there to solve it.
+        """
+        mmc, laser = self._mmc, config.excitation_device
+        plan = _plan_scan(mmc, config)
+        _check_powers(mmc, laser, [step.power for step in steps])
+        shortest, longest = _exposure_limits(mmc, math.inf)
+        for step in steps:
+            if not shortest <= step.exposure_ms <= longest:
+                raise ValueError(
+                    f"The integration time must be {shortest:g} to {longest:g} ms, not "
+                    f"{step.exposure_ms:g} ms"
+                )
+        _wavelength_calibration.wavelength_axis(mmc, int(mmc.getImageWidth()))
+        _wavelength_calibration.sensitivity_table(mmc)
+        if config.tilt is not None:
+            _PiezoFocus(mmc, config.piezo_z_stage, config.tilt).check(plan.corners())
+        check_output(config.output_path)
+
+        light = LightState.read(mmc)
+        now = self._conditions(config, read=True)
+        if self._light is not None and self._light[0].fit(now):
+            # the laser may have been switched off since, to protect the sample
+            light = self._light[1]
+        light.require(laser)
+        stages = read_pl_stages(mmc)
+        return MapSetup(
+            config=config,
+            steps=steps,
+            size=self._map_size(config),
+            stages=stages,
+            positions=StagePositions.read(mmc, stages),
+            objective=current_objective(mmc),
+            light=light,
+            dark_correction=bool(_dark_correction(mmc)),
+            wait_s=self.sweep_group.wait.value(),
+            sweep_step_um=self.tilt_group.sweep_step.value(),
+        )
+
+    # --------------------------------- queue ---------------------------------
+
+    def add_to_queue(self) -> None:
+        """Add the maps to the queue, to record them where the stages are now."""
+
+        def prepare() -> None:
+            read_pl_stages(self._mmc).require("focus_z")
+            if not current_objective(self._mmc)[0]:
+                raise ValueError(
+                    "The objective is not known, so the queue could not change to it "
+                    f"later. Select it in the {' or '.join(OBJECTIVE_GROUPS)} group"
+                )
+            self._prepare(self._add_setup)
+
+        self._attempt(prepare)
+
+    def _add_setup(self, config: PLMapConfig, steps: tuple[PowerStep, ...]) -> None:
+        if not steps:
+            power = _get_power(self._mmc, config.excitation_device)
+            steps = (PowerStep(power, config.exposure_ms),)
+        setup = self._setup(config, steps)
+        self.queue_group.add(setup)
+        self.path.setText(str(config.output_path))
+        self.status.setText(f"Added {setup.name} to the queue{self._warning_text()}")
+
+    def start_queue(self) -> None:
+        """Record all maps of the queue that are not recorded yet."""
+        self._attempt(self._start_queue)
+
+    def _start_queue(self) -> None:
+        group = self.queue_group
+        if not group.results:
+            raise ValueError("Add a setup to the queue first")
+        retract = Settings.instance().pl_map_retract_um
+        if retract is None:
+            raise ValueError(
+                'Set "Lower Focus Z to change objectives by" in the Settings first. It '
+                "must be far enough for every objective to turn without touching the "
+                "sample"
+            )
+        results = group.results
+        if not any(result.left() for result in results):
+            # everything again
+            results = [SetupResults(result.setup) for result in results]
+        for result in results:
+            check_output(result.setup.config.output_path)
+        check_disk_space(
+            [
+                (
+                    result.setup.config.output_path,
+                    result.setup.size.file_bytes * len(result.left()),
+                )
+                for result in results
+            ]
+        )
+        worker = _PLQueueWorker(
+            self._mmc,
+            [result.setup for result in results],
+            retract_um=retract,
+            done=group.done() if results is group.results else (),
+        )
+        seconds = sum(self._part_seconds(results, worker))
+        if not self._confirm_queue(
+            describe_queue(self._mmc, results, retract_um=retract, seconds=seconds)
+        ):
+            self.status.setText("The queue was not started")
+            return
+        group.results = results
+        self._start_queue_worker(results, None, "Queue", worker)
+
+    def _confirm_queue(self, text: str) -> bool:
+        """Ask whether to start the queue."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Start the queue?")
+        box.setText(text)
+        start = box.addButton("Start", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        box.exec()
+        return bool(box.clickedButton() == start)
+
+    def _start_queue_worker(
+        self,
+        results: list[SetupResults],
+        config: PLMapConfig | None,
+        task: str,
+        worker: _PLQueueWorker | None = None,
+    ) -> None:
+        """Record several maps. Without a `worker`, stay at the current position."""
+        if worker is None:
+            setups = [result.setup for result in results]
+            worker = _PLQueueWorker(self._mmc, setups, retract_um=None)
+        worker.taskStarted.connect(self._on_part_started)
+        worker.mapChanged.connect(self._on_map_changed)
+        self._results = results
+        self._start_worker(worker, config, task)
+        self.queue_group.refresh()
+
+    def _on_part_started(self, part: Task) -> None:
+        self._part = part
+        self.progress.setValue(0)
+        if self._left is not None and isinstance(self._worker, _PLQueueWorker):
+            self._left.start(self._worker.tasks.index(part))
+        self._update_time()
+
+    def _on_map_changed(self, setup: int, step: int, outcome: MapOutcome) -> None:
+        self._results[setup].outcomes[step] = outcome
+        self.queue_group.refresh()
+        self.status.setToolTip("\n".join(r.details() for r in self._results))
+
+    # ----------------------------- estimated times -----------------------------
+
+    def _map_size(self, config: PLMapConfig) -> MapSize:
+        """Return what a map consists of."""
+        mmc = self._mmc
+        _, inner_stage, inner_area = config.inner_scan()
+        return MapSize(
+            sample_points=config.sample_area.points if config.moves_sample else 1,
+            inner_points=inner_area.points,
+            background_points=1 if config.uses_piezo else inner_area.points,
+            scans=config.integrated_scans,
+            camera=str(mmc.getCameraDevice()),
+            sample_stage=config.sample_stage if config.moves_sample else "",
+            inner_stage=inner_stage,
+            inner_stepper=not config.uses_piezo,
+            focus_points=self._focus_points(config) if self._uses_tilt() else 0,
+            pixels=int(mmc.getImageWidth()),
+        )
+
+    def _focus_points(self, config: PLMapConfig) -> int:
+        """Return the number of spectra that are needed to find the focus once."""
+        low, high, _ = piezo_z_range(
+            self._mmc, config.piezo_z_stage, self._z_range_fallback()
+        )
+        return focus_count((low, high), self.tilt_group.sweep_step.value())
+
+    def _tilt_check_seconds(self, config: PLMapConfig) -> float:
+        """Return about how long it takes to check the tilt."""
+        pattern = Settings.instance().pl_map_tilt_pattern
+        points = len(check_points(np.arange(2), np.arange(2), pattern))
+        # once at every point, and at the first one again
+        spectra = (points + 1) * self._focus_points(config)
+        scan = self._timing.scan_s(str(self._mmc.getCameraDevice()), config.exposure_ms)
+        return spectra * (PIEZO_MOVE_S + config.integrated_scans * scan)
+
+    def _estimate(self, config: PLMapConfig) -> tuple[float, dict[float, PowerStep]]:
+        """Return how long everything takes, and the integration times in use.
+
+        The longest integration time is assumed for powers without one.
+        """
+        size, timing, group = self._map_size(config), self._timing, self.sweep_group
+        seconds = 0.0
+        if self._uses_tilt() and (
+            self._tilt is None or self._tilt[0] != self._tilt_key(config)
+        ):
+            seconds = self._tilt_check_seconds(config)
+        if not group.enabled.isChecked():
+            return seconds + size.map_s(timing, config.exposure_ms), {}
+        known = group.known(self._conditions(config))
+        for power in group.power_list():
+            step = known.get(power) or PowerStep(power, group.longest.value())
+            parts = step_seconds(size, timing, step, group.wait.value())
+            seconds += sum(parts.values())
+        return seconds, known
+
+    def _update_time(self, *_: object) -> None:
+        """Show how long it takes: what is running, or else the current settings."""
+        if self._restoring:
+            return
+        if self._acquiring:
+            self.time_label.setText(self._describe_time_left())
+            return
+        known: dict[float, PowerStep] = {}
+        text = ""
+        # there is no estimate as long as a setting is missing
+        with suppress(ValueError, RuntimeError):
+            config = self._configuration(light=False, save=False)
+            seconds, known = self._estimate(config)
+            group = self.sweep_group
+            if group.enabled.isChecked() and set(group.power_list()) - known.keys():
+                text = (
+                    f"Estimated time: at most {format_duration(seconds)}, as the "
+                    "integration times are not known yet"
+                )
+            else:
+                text = (
+                    f"Estimated time: {format_duration(seconds)}, ends about "
+                    f"{format_end(seconds)}"
+                )
+        self.time_label.setText(text)
+        self.sweep_group.show_times(known)
+        self.queue_group.update_total()
+
+    def _part_seconds(
+        self, results: Sequence[SetupResults], worker: _PLQueueWorker
+    ) -> list[float]:
+        """Return the estimated duration of every part of a queue."""
+        return [
+            results[part.setup].setup.task_s(self._timing, part)
+            for part in worker.tasks
+        ]
+
+    def _time_left(
+        self, worker: _Worker, config: PLMapConfig | None
+    ) -> TimeLeft | None:
+        """Return the time left for a worker that starts now. None if not known."""
+        if isinstance(worker, _PLQueueWorker):
+            return TimeLeft(self._part_seconds(self._results, worker))
+        if config is None or isinstance(worker, _PLExposureWorker):
+            return None
+        if isinstance(worker, _PLTiltCheckWorker):
+            seconds = self._tilt_check_seconds(config)
+        else:
+            size = self._map_size(config)
+            estimate = (
+                size.map_s if isinstance(worker, _PLMapWorker) else size.background_s
+            )
+            seconds = estimate(self._timing, config.exposure_ms)
+        left = TimeLeft([seconds])
+        left.start(0)
+        return left
+
+    def _describe_time_left(self) -> str:
+        """Return how long it takes until what is running is done."""
+        left, part, worker = self._left, self._part, self._worker
+        if left is None:
+            return ""
+        total = left.total()
+        text = f"{format_duration(total)} left, ends about {format_end(total)}"
+        if not isinstance(worker, _PLQueueWorker) or part is None:
+            return text
+        setup = self._results[part.setup].setup
+        if part.kind == "setup":
+            now = f"Going to {setup.name}"
+        else:
+            maps = [
+                (number, step)
+                for number, result in enumerate(self._results)
+                for step in range(len(result.setup.steps))
+            ]
+            name = format_power(setup.steps[part.step].power)
+            if setup.objective[1]:
+                name = f"{setup.objective[1]}, {name}"
+            seconds = left.until(worker.tasks.index(replace(part, kind="map")))
+            now = (
+                f"Map {maps.index((part.setup, part.step)) + 1} of {len(maps)} "
+                f"({name}), {format_duration(seconds)} left"
+            )
+        return f"{now}. {self._task}: {text}"
+
+    def _on_timed(self, times: MapTimes) -> None:
+        """Remember how long the parts of a map took, for better estimates."""
+        worker = self._worker
+        if isinstance(worker, _PLQueueWorker) and self._part is not None:
+            setup = self._results[self._part.setup].setup
+            size, exposure = setup.size, setup.steps[self._part.step].exposure_ms
+        elif self._single is not None:
+            size, exposure = self._single
+        else:
+            return
+        size.learn(self._timing, exposure, times)
+        if isinstance(worker, _PLQueueWorker) and self._left is not None:
+            self._left.set_durations(self._part_seconds(self._results, worker))
+        self.queue_group.set_timing(self._timing)
+        if Settings.instance().update(pl_map_timing=dict(self._timing.values)):
+            self._flush_timer.start()
+
+    # ------------------------------- tilt check -------------------------------
 
     def _start_tilt_check(self, config: PLMapConfig) -> None:
         read_pl_stages(self._mmc).require("piezo_z", "focus_z")
@@ -1765,7 +3265,6 @@ class PLMappingWidget(QWidget):
             z_range_fallback=self._z_range_fallback(),
         )
         worker.checked.connect(self._on_tilt_checked)
-        self._map_after_check = None
         self._tilt = None
         self._tilt_key_pending = self._tilt_key(config)
         self.refresh_stages()
@@ -1801,42 +3300,59 @@ class PLMappingWidget(QWidget):
         self._tilt = (self._tilt_key_pending, result)
         self.tilt_group.result.setText(result.describe())
 
+    # -------------------------------- workers --------------------------------
+
     def get_background(self) -> None:
         """Acquire one background spectrum per Spectro stage position."""
-        try:
+
+        def start() -> None:
             config = self._configuration()
-        except (ValueError, FileExistsError) as exc:
-            self.status.setText(str(exc))
-            return
-        self._start_worker(_PLBackgroundWorker(self._mmc, config), config, "Background")
+            worker = _PLBackgroundWorker(self._mmc, config)
+            self._start_worker(worker, config, "Background")
+
+        self._attempt(start)
 
     def _start_worker(
         self,
         worker: _Worker,
-        config: PLMapConfig,
+        config: PLMapConfig | None,
         task: str,
     ) -> None:
+        """Start a worker. Raise ValueError if the spectrometer is in use."""
+        if self._mmc.mda.is_running():
+            raise ValueError("Wait until the running acquisition is done, or cancel it")
         if self._worker is not None:
             # It may still be in the last lines of its run method.
             self._worker.wait()
-        if not isinstance(worker, _PLTiltCheckWorker):
+        if self._mmc.isSequenceRunning():  # live mode
+            self._mmc.stopSequenceAcquisition()
+        saves = not isinstance(worker, _PLTiltCheckWorker | _PLExposureWorker)
+        if saves and config is not None:
             self.path.setText(str(config.output_path))
         self.progress.setValue(0)
         worker.progressChanged.connect(self._on_progress)
         worker.failed.connect(self._on_failed)
         worker.statusChanged.connect(self._on_finished)
-        if isinstance(worker, _PLMapWorker):
+        if isinstance(worker, _PLMapWorker | _PLExposureWorker):
             worker.warning.connect(self._on_warning)
-        self._warning = ""
+        self._single = None
+        if isinstance(worker, _PLMapWorker | _PLQueueWorker):
+            worker.timed.connect(self._on_timed)
+            if config is not None:
+                self._single = (self._map_size(config), config.exposure_ms)
+        self._left = self._time_left(worker, config)
+        self._part = None
         self._worker = worker
         self._task = task
         self._set_acquiring(True)
         self.status.setText(f"{task} in progress")
+        self.status.setToolTip("")
+        self._update_time()
         worker.start()
 
     def cancel_mapping(self) -> None:
         """Request cancellation between stage positions."""
-        self._map_after_check = None
+        self._next = None
         if self._worker is not None:
             self._worker.cancel()
             self.status.setText("Canceling after the current spectrum")
@@ -1844,30 +3360,47 @@ class PLMappingWidget(QWidget):
     def _on_progress(self, done: int, total: int) -> None:
         self.progress.setMaximum(total)
         self.progress.setValue(done)
+        if self._left is not None:
+            self._left.progress(done, total)
 
     def _on_warning(self, message: str) -> None:
-        self._warning = message
+        if message not in self._warnings:
+            self._warnings.append(message)
         self.status.setText(f"{self._task} in progress. Warning: {message}")
+
+    def _warning_text(self) -> str:
+        """Return all warnings, to add them to the status."""
+        return f" (warning: {'; '.join(self._warnings)})" if self._warnings else ""
 
     def _on_finished(self, status: str) -> None:
         self._set_acquiring(False)
-        suffix = f" (warning: {self._warning})" if self._warning else ""
-        if status == "complete":
-            self.status.setText(f"{self._task} complete{suffix}")
-        elif status == "canceled":
-            self.status.setText(f"{self._task} canceled{suffix}")
-        elif status == "error" and not self.status.text().startswith("Error:"):
-            self.status.setText(f"{self._task} failed")
+        results, self._results = self._results, []
+        summary = summarize(results)
+        if status == "error":
+            text = self.status.text()
+            if not text.startswith("Error:"):
+                text = f"{self._task} failed"
+            self.status.setText(f"{text}. {summary}" if summary else text)
+        else:
+            text = f"{self._task} {status}"
+            text += f": {summary}" if summary else ""
+            self.status.setText(text + self._warning_text())
         if self._task == "Tilt check" and self._tilt is None:
             self.tilt_group.result.setText("Not checked")
-        pending, self._map_after_check = self._map_after_check, None
-        if pending is not None and status == "complete" and self._tilt is not None:
-            self._start_map(replace(pending, tilt=self._tilt[1]))
+        self._update_time()
+        following, self._next = self._next, None
+        if following is not None and status == "complete":
+            self._go_on(following)
 
     def _on_failed(self, message: str) -> None:
         self.status.setText(f"Error: {message}")
 
     def _set_acquiring(self, acquiring: bool) -> None:
+        self._acquiring = acquiring
+        self._clock.setInterval(_CLOCK_RUNNING_MS if acquiring else _CLOCK_IDLE_MS)
+        keep_awake(acquiring)
+        self._watch_window(acquiring)
+        self.queue_group.set_acquiring(acquiring)
         self.start_button.setEnabled(not acquiring)
         self.background_button.setEnabled(not acquiring)
         self.import_button.setEnabled(not acquiring)
@@ -1878,6 +3411,7 @@ class PLMappingWidget(QWidget):
             self.spectro_group,
             self.piezo_group,
             self.tilt_group,
+            self.sweep_group,
         ):
             group.setEnabled(not acquiring)
         self.excitation.setEnabled(not acquiring)
@@ -1888,10 +3422,54 @@ class PLMappingWidget(QWidget):
         self.path.setEnabled(not acquiring)
         self.browse_button.setEnabled(not acquiring)
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        self._flush_parameters()
-        self._map_after_check = None
+    def _watch_window(self, watch: bool) -> None:
+        """Ask before the main window is closed (see `eventFilter`), or stop that."""
+        if self._watched_window is not None:
+            self._watched_window.removeEventFilter(self)
+            self._watched_window = None
+        if not watch:
+            return
+        window = self.window() or self
+        while (parent := window.parentWidget()) is not None:
+            window = parent.window() or parent
+        if window is not self:
+            window.installEventFilter(self)
+            self._watched_window = window
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Don't let the program close while something is recorded, unless confirmed.
+
+        The lasers would stay on.
+        """
+        if (
+            event.type() == QEvent.Type.Close
+            and watched is self._watched_window
+            and self._worker is not None
+            and self._worker.isRunning()
+        ):
+            if not self._confirm_close():
+                event.ignore()
+                return True
+            self._stop()
+        return bool(super().eventFilter(watched, event))
+
+    def _confirm_close(self) -> bool:
+        """Ask whether to stop what is running and close the program."""
+        answer = QMessageBox.question(
+            self,
+            "Close the program?",
+            f"{self._task} is still in progress. Stop it and close the program?",
+        )
+        return bool(answer == QMessageBox.StandardButton.Yes)
+
+    def _stop(self) -> None:
+        """Cancel what is running, and wait until it has stopped."""
+        self._next = None
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._flush_parameters()
+        self._stop()
         super().closeEvent(event)
