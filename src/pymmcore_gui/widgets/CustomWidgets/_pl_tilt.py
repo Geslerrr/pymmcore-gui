@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -182,6 +182,8 @@ class TiltResult:
     focus_z_moved_um: float
     center_um: Point
     """Sample XY position when the check was started."""
+    refocused_um: float | None = None
+    """By how much the plane was shifted since, if the sample was refocused."""
 
     def describe(self) -> str:
         """Return a one-line summary for the user."""
@@ -274,6 +276,7 @@ class TiltCheck:
         self._progress = progress
         self._canceled = canceled
         self._done = 0
+        self._total = 0
 
     def run(self) -> TiltResult:
         """Run the check.
@@ -292,6 +295,30 @@ class TiltCheck:
                 raise RuntimeError(f"{exc} ({problem})") from exc
             raise
         return result
+
+    def refocus(self, result: TiltResult) -> TiltResult:
+        """Find the focus at the center again, and shift an earlier result to it.
+
+        Only the piezo moves.  If the focus is not found (`NoFocusError`) it goes back
+        to where it was.
+        """
+        start = self._stages.get_piezo_z()
+        self._done = 0
+        self._total = len(self._sweep) + 2
+        try:
+            peak = self._check_point(self._center)
+            if peak.edge:
+                raise NoFocusError("The focus is out of reach of the piezo Z")
+            self._stages.move_piezo_z(peak.z_um)
+        except BaseException:
+            self._stages.move_piezo_z(start)
+            raise
+        shift = peak.z_um - result.plane.z(*self._center)
+        return replace(
+            result,
+            plane=replace(result.plane, z0_um=result.plane.z0_um + shift),
+            refocused_um=(result.refocused_um or 0.0) + shift,
+        )
 
     def _restore(self, piezo_start: float, focus_start: float) -> str:
         """Move the Z stages back. Return what could not be moved."""
@@ -364,6 +391,8 @@ class TiltCheck:
     ) -> list[FocusPeak]:
         """Find the focus at each point, up to the first one that is out of reach."""
         self._done = 0
+        # one sweep per point and one for the drift, and 2 spectra to confirm each
+        self._total = (len(points) + 1) * len(self._sweep) + 2 * len(points)
         peaks: list[FocusPeak] = []
         for point in points:
             peak = self._check_point(point, before)
@@ -427,9 +456,7 @@ class TiltCheck:
         self._stages.move_piezo_z(z)
         counts = self._stages.measure()
         self._done += 1
-        # one sweep per point and one for the drift, and 2 spectra to confirm each
-        total = (len(self._points) + 1) * len(self._sweep) + 2 * len(self._points)
-        self._progress(min(self._done, total), total)
+        self._progress(min(self._done, self._total), self._total)
         return counts
 
     def _is_reproducible(self, counts: list[float]) -> bool:

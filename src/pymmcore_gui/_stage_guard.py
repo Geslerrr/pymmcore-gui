@@ -55,6 +55,8 @@ class StageGuardSignals(QObject):
 
     moveRefused = Signal(object)
     """Emitted with the `StageMoveRefusedError`, from the thread that tried to move."""
+    homed = Signal(str)
+    """Emitted with the label of a stage that was homed, so its positions changed."""
 
 
 def high_magnification_presets(core: CMMCorePlus) -> list[str]:
@@ -241,6 +243,7 @@ class GuardedCore(CMMCorePlus):
         if reason := self.homing_refusal():
             self._refuse(reason)
         super().home(xyOrZStageLabel)
+        self.guard_signals.homed.emit(xyOrZStageLabel)
 
 
 def install_stage_guard(core: CMMCorePlus) -> GuardedCore:

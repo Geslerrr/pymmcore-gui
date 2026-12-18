@@ -106,6 +106,7 @@ def test_settings_dialog_restore_defaults(qtbot: QtBot, settings: Settings) -> N
         "pl_map_piezo_z_max_um": 100,
         "protected_z_stage": None,
         "z_limit_um": None,
+        "pl_map_retract_um": None,
         "send_error_reports": None,
     }
     assert settings.accumulation_number == 9
@@ -182,6 +183,17 @@ def test_settings_dialog_safety(
     dialog.z_limit_enabled.setChecked(False)
     dialog.apply()
     assert settings.z_limit_um is None
+
+    # the distance must be set on purpose before the PL Mapping queue can start
+    assert settings.pl_map_retract_um is None
+    assert not dialog.pl_map_retract_um.isEnabled()
+    dialog.retract_enabled.setChecked(True)
+    dialog.pl_map_retract_um.setValue(2500)
+    dialog.apply()
+    assert settings.pl_map_retract_um == 2500
+    dialog.retract_enabled.setChecked(False)
+    dialog.apply()
+    assert settings.pl_map_retract_um is None
 
     # a stage that isn't in the current config is kept
     settings.protected_z_stage = "other"

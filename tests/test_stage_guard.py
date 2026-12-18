@@ -194,9 +194,13 @@ def test_homing_at_100x(core: GuardedCore, stage: str) -> None:
     with pytest.raises(StageMoveRefusedError, match="Homing is blocked"):
         core.home(stage)
 
+    homed: list[str] = []
+    core.guard_signals.homed.connect(homed.append)
     core.setConfig("Objective", "10X")
     assert not core.homing_refusal()
+    assert not homed
     core.home("XY")  # (the simulated Z stages can't home)
+    assert homed == ["XY"]
 
 
 # ------------------------- Which objective it is -------------------------

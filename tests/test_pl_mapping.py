@@ -14,6 +14,7 @@ from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
 from pymmcore_gui._stage_guard import install_stage_guard
 from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
+from pymmcore_gui.widgets._config_groups import ConfigGroupsWidget
 from pymmcore_gui.widgets.CustomWidgets import _pl_mapping, _pl_stages
 from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     PLMapConfig,
@@ -96,6 +97,21 @@ def test_objective_magnification_accepts_x_on_either_side() -> None:
     assert _objective_magnification(core) == 100
     core.getCurrentConfig = lambda _group: "Nikon objective 100X"  # type: ignore[method-assign]
     assert _objective_magnification(core) == 100
+
+
+@pytest.mark.parametrize(("prop", "value"), [("Label", "Nikon 20X"), ("State", "3")])
+def test_objective_label_of_a_preset(
+    mmcore: CMMCorePlus, prop: str, value: str
+) -> None:
+    for group in ("Objective", "Objectives"):
+        if group in mmcore.getAvailableConfigGroups():
+            mmcore.deleteConfigGroup(group)
+    mmcore.defineStateLabel("Objective", 3, "Nikon 20X")
+    mmcore.defineConfig("Objective", "small spot", "Objective", prop, value)
+    mmcore.setConfig("Objective", "small spot")
+    mmcore.waitForSystem()
+    assert _pl_mapping._objective_label(mmcore) == "Nikon 20X"
+    assert _pl_mapping._objective_magnification(mmcore) == 20
 
 
 def test_pl_map_writer_stores_flat_axes_and_appends_maps(tmp_path: Path) -> None:
@@ -266,6 +282,9 @@ class _FakeCore:
     def getBytesPerPixel(self) -> int:
         return 2
 
+    def getImageBitDepth(self) -> int:
+        return 16
+
 
 def test_pl_map_worker_moves_both_stages_for_each_spectrum(tmp_path: Path) -> None:
     path = tmp_path / "worker-map.h5"
@@ -339,6 +358,34 @@ def test_pl_map_worker_integrates_scans_and_saves_note(tmp_path: Path) -> None:
         metadata = json.loads(map_group["metadata/summary_json"][()])
         assert metadata["integrated_scans"] == 3
         assert metadata["note"] == "cryostat at 4 K\nsecond line"
+
+
+def test_pl_map_stores_sums_far_above_16_bits(tmp_path: Path) -> None:
+    """Spectra of 16 bits are added up in Python and stored without being cut off."""
+
+    class FullCore(_FakeCore):
+        def getImage(self) -> np.ndarray:
+            return np.array([[65535, 65535, 1]], dtype=np.uint16)
+
+    path = tmp_path / "big-sums.h5"
+    config = PLMapConfig(
+        "Sample",
+        "Spectro",
+        ScanArea(1, 1, 1, "Center"),
+        ScanArea(1, 1, 1, "Center"),
+        10,
+        "Excitation",
+        path,
+        integrated_scans=1000,
+    )
+    _PLMapWorker(FullCore(), config).run()  # type: ignore[arg-type]
+
+    with h5py.File(path, "r") as h5_file:
+        spectra = h5_file["entry/maps/map_0001/data/spectra"]
+        assert spectra.dtype == np.float64
+        np.testing.assert_array_equal(spectra[0, 0], [65_535_000, 65_535_000, 1000])
+        # every single scan reached the full scale of the spectrometer
+        assert h5_file["entry/maps/map_0001/data/saturated"][0, 0]
 
 
 def test_pl_map_worker_records_cancel_after_current_spectrum(tmp_path: Path) -> None:
@@ -475,6 +522,23 @@ def test_stage_roles_from_config_file(mmcore: CMMCorePlus, tmp_path: Path) -> No
     stages = read_pl_stages(mmcore)
     assert (stages.sample_xy, stages.piezo_z) == ("XY", "PiezoZ")
     assert set(stages.problems) == {"spectro_xy", "piezo_xy", "focus_z"}
+
+
+def test_config_groups_widget_keeps_the_stage_roles(qtbot, mmcore: CMMCorePlus) -> None:
+    widget = ConfigGroupsWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    _define_stages(mmcore)  # e.g. a config file is loaded while it is open
+    other = ConfigGroupsWidget(mmcore=mmcore)
+    qtbot.addWidget(other)
+    stages = read_pl_stages(mmcore)
+    assert not stages.problems
+    assert (stages.sample_xy, stages.focus_z) == ("XY", "Z")
+
+    expected = set(mmcore.getAvailableConfigGroups()) - {"PLMapStages"}
+    for table in (widget.table_wdg, other.table_wdg):
+        shown = [table.item(row, 0).text() for row in range(table.rowCount())]
+        assert len(shown) == len(expected)
+        assert set(shown) == expected
 
 
 def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore) -> None:

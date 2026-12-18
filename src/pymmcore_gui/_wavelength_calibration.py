@@ -54,7 +54,7 @@ def sensitivity_table(core: CMMCorePlus) -> np.ndarray | None:
 
 
 def camera_corrects(core: CMMCorePlus) -> bool:
-    """Return whether the camera itself corrects the sensitivity (CCS100)."""
+    """Return whether the camera itself corrects the sensitivity of its pixels."""
     return _camera_property(core, "AmplitudeCorrection") == "On"
 
 
