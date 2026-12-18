@@ -50,6 +50,8 @@ if sys.platform == "win32":
         with contextlib.suppress(OSError):
             ctypes.WinDLL(dll)
 
+# importing _logging makes pymmcore-plus log rotation tolerate a locked file
+from . import _logging  # noqa: F401
 from ._app import create_mmgui
 from ._main_window import MicroManagerGUI
 from .actions import ActionInfo, CoreAction, WidgetAction
