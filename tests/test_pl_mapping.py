@@ -12,6 +12,7 @@ from useq import MDAEvent, MDASequence
 
 from pymmcore_gui import _wavelength_calibration
 from pymmcore_gui._hdf5_writer import HDF5PLBackgroundWriter, HDF5PLMapWriter
+from pymmcore_gui._settings import Settings
 from pymmcore_gui._stage_guard import install_stage_guard
 from pymmcore_gui._wavelength_calibration import load_wavelength_calibration
 from pymmcore_gui.widgets._config_groups import ConfigGroupsWidget
@@ -33,6 +34,8 @@ from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
     write_parameters_file,
 )
 from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
+    PL_STAGE_ROLES,
+    PL_STAGES_GROUP,
     StageMover,
     move_z,
     read_pl_stages,
@@ -44,8 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from pymmcore_plus import CMMCorePlus
-
-    from pymmcore_gui._settings import Settings
+    from pytestqt.qtbot import QtBot
 
 
 @pytest.fixture(autouse=True)
@@ -465,25 +467,31 @@ def test_duplicate_combined_positions_are_counted() -> None:
     assert duplicates == 16 - 9
 
 
+def _set_stage(**stages: str | None) -> None:
+    """Choose PL mapping stages in the Settings, e.g. ``sample_xy="XY"``."""
+    Settings.instance().update(
+        **{f"pl_map_stage_{role}": stage for role, stage in stages.items()}
+    )
+
+
 def _define_stages(mmcore: CMMCorePlus) -> None:
     """Load demo XY stages and assign all PL mapping roles."""
     for name in ("Spectro", "Piezo"):
         mmcore.loadDevice(name, "DemoCamera", "DXYStage")
         mmcore.initializeDevice(name)
-    for role, prop, stage in (
-        ("Sample XY", "XYStage", "XY"),
-        ("Spectro XY", "XYStage", "Spectro"),
-        ("Piezo XY", "XYStage", "Piezo"),
-        ("Piezo Z", "Focus", "Z1"),
-        ("Focus Z", "Focus", "Z"),
-    ):
-        mmcore.defineConfig("PLMapStages", role, "Core", prop, stage)
+    _set_stage(
+        sample_xy="XY",
+        spectro_xy="Spectro",
+        piezo_xy="Piezo",
+        piezo_z="Z1",
+        focus_z="Z",
+    )
 
 
-def test_stage_roles_from_config(mmcore: CMMCorePlus) -> None:
+def test_stage_roles_from_settings(mmcore: CMMCorePlus) -> None:
     stages = read_pl_stages(mmcore)
     assert stages.sample_xy == ""
-    with pytest.raises(ValueError, match="ConfigGroup,PLMapStages,Sample XY,Core,XY"):
+    with pytest.raises(ValueError, match="No Sample XY stage is chosen"):
         stages.require("sample_xy")
 
     _define_stages(mmcore)
@@ -492,20 +500,25 @@ def test_stage_roles_from_config(mmcore: CMMCorePlus) -> None:
     assert (stages.piezo_xy, stages.piezo_z, stages.focus_z) == ("Piezo", "Z1", "Z")
     assert not stages.problems
     stages.require("sample_xy", "piezo_z")
+    # no config group is needed or made
+    assert "PLMapStages" not in mmcore.getAvailableConfigGroups()
 
 
 def test_stage_roles_of_unusable_stages(mmcore: CMMCorePlus) -> None:
-    mmcore.defineConfig("PLMapStages", "Sample XY", "Core", "XYStage", "Missing")
-    mmcore.defineConfig("PLMapStages", "Piezo XY", "Core", "XYStage", "Z")  # wrong type
-    # a property of the stage itself, and any capitalization, works as well
-    mmcore.defineConfig("PLMapStages", "piezo z", "Z1", "Position", "0")
+    _set_stage(sample_xy="Missing", piezo_xy="Z", piezo_z="Z1")  # Z: wrong type
     stages = read_pl_stages(mmcore)
-    assert "'Missing', which is not an XY stage" in stages.problems["sample_xy"]
-    assert "'Z', which is not an XY stage" in stages.problems["piezo_xy"]
+    assert (
+        "'Missing' in the Settings, which is not an XY stage"
+        in (stages.problems["sample_xy"])
+    )
+    assert (
+        "'Z' in the Settings, which is not an XY stage" in stages.problems["piezo_xy"]
+    )
     assert stages.piezo_z == "Z1"
 
 
-def test_stage_roles_from_config_file(mmcore: CMMCorePlus, tmp_path: Path) -> None:
+def test_old_stage_config_group_is_ignored(mmcore: CMMCorePlus, tmp_path: Path) -> None:
+    """A config file with the old PLMapStages group still loads, but is not read."""
     config = tmp_path / "stages.cfg"
     config.write_text(
         "Property,Core,Initialize,0\n"
@@ -520,21 +533,24 @@ def test_stage_roles_from_config_file(mmcore: CMMCorePlus, tmp_path: Path) -> No
     )
     mmcore.loadSystemConfiguration(str(config))
     stages = read_pl_stages(mmcore)
-    assert (stages.sample_xy, stages.piezo_z) == ("XY", "PiezoZ")
-    assert set(stages.problems) == {"spectro_xy", "piezo_xy", "focus_z"}
+    assert (stages.sample_xy, stages.piezo_z) == ("", "")
+    assert set(stages.problems) == set(PL_STAGE_ROLES)
 
 
-def test_config_groups_widget_keeps_the_stage_roles(qtbot, mmcore: CMMCorePlus) -> None:
+def test_config_groups_widget_hides_the_old_stage_group(
+    qtbot, mmcore: CMMCorePlus
+) -> None:
     widget = ConfigGroupsWidget(mmcore=mmcore)
     qtbot.addWidget(widget)
-    _define_stages(mmcore)  # e.g. a config file is loaded while it is open
+    # an old config file is loaded while it is open; its presets differ
+    mmcore.defineConfig(PL_STAGES_GROUP, "Sample XY", "Core", "XYStage", "XY")
+    mmcore.defineConfig(PL_STAGES_GROUP, "Focus Z", "Core", "Focus", "Z")
     other = ConfigGroupsWidget(mmcore=mmcore)
     qtbot.addWidget(other)
-    stages = read_pl_stages(mmcore)
-    assert not stages.problems
-    assert (stages.sample_xy, stages.focus_z) == ("XY", "Z")
+    # the table must not delete the presets it would find inconsistent
+    assert set(mmcore.getAvailableConfigs(PL_STAGES_GROUP)) == {"Sample XY", "Focus Z"}
 
-    expected = set(mmcore.getAvailableConfigGroups()) - {"PLMapStages"}
+    expected = set(mmcore.getAvailableConfigGroups()) - {PL_STAGES_GROUP}
     for table in (widget.table_wdg, other.table_wdg):
         shown = [table.item(row, 0).text() for row in range(table.rowCount())]
         assert len(shown) == len(expected)
@@ -546,12 +562,12 @@ def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore) -> None:
     qtbot.addWidget(widget)
     widget.path.setText("map")
     assert widget.sample_group.stage.text() == "Not set"
-    assert "ConfigGroup,PLMapStages" in widget.sample_group.stage.toolTip()
+    assert "Choose it in the Settings" in widget.sample_group.stage.toolTip()
     widget.start_mapping()
     assert widget._worker is None
-    assert "ConfigGroup,PLMapStages,Sample XY" in widget.status.text()
+    assert "No Sample XY stage is chosen" in widget.status.text()
 
-    # follows changes of the config group
+    # follows changes of the Settings
     _define_stages(mmcore)
     assert widget.sample_group.stage.text() == "XY"
     assert widget.spectro_group.stage.text() == "Spectro"
@@ -568,13 +584,13 @@ def test_pl_mapping_widget_refreshes_devices(qtbot, mmcore) -> None:
     assert config.note == "test note"
 
     # only what the mode needs is required
-    mmcore.deleteConfig("PLMapStages", "Spectro XY")
+    _set_stage(spectro_xy=None)
     assert widget.spectro_group.stage.text() == "Not set"
     with pytest.raises(ValueError, match="No Spectro XY stage"):
         widget._configuration()
     widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
     assert widget._configuration().piezo_stage == "Piezo"
-    mmcore.deleteConfigGroup("PLMapStages")
+    _set_stage(piezo_xy=None)
     assert widget.piezo_group.stage.text() == "Not set"
 
 
@@ -1048,9 +1064,9 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore) -> None:
     assert widget.piezo_group.isVisible()
     assert not widget.tilt_group.isVisible()
     # no sample stage is needed
-    mmcore.deleteConfig("PLMapStages", "Sample XY")
+    _set_stage(sample_xy=None)
     assert widget._configuration().mode == "piezo_only"
-    mmcore.deleteConfig("PLMapStages", "Piezo XY")
+    _set_stage(piezo_xy=None)
     with pytest.raises(ValueError, match="No Piezo XY stage"):
         widget._configuration()
 
@@ -1687,7 +1703,7 @@ def test_pl_mapping_widget_tilt_settings(
 ) -> None:
     group = tilt_widget.tilt_group
     assert group.pattern.text() == "4 corners + center"
-    assert group.z_range.text() == "0 to 100 µm (Settings)"
+    assert group.z_range.text() == "0 to 20 µm (Settings)"
     assert group.stages.text() == "Piezo Z: Z1, Focus Z: Z"
 
     settings.update(pl_map_tilt_pattern="three_corners", pl_map_piezo_z_max_um=80.0)
@@ -1701,7 +1717,7 @@ def test_pl_mapping_widget_tilt_settings(
     settings.update(protected_z_stage="Z")
     assert "not protected" not in group.stages.text()
 
-    mmcore.deleteConfig("PLMapStages", "Focus Z")
+    _set_stage(focus_z=None)
     assert group.stages.text() == "Piezo Z: Z1, Focus Z: not set"
     tilt_widget.check_tilt()
     assert tilt_widget._worker is None
@@ -1775,8 +1791,7 @@ def test_pl_mapping_widget_checks_the_tilt_before_a_map(
     assert needs_check()
     assert not needs_check()
 
-    mmcore.deleteConfig("PLMapStages", "Focus Z")
-    mmcore.defineConfig("PLMapStages", "Focus Z", "Core", "Focus", "Z1")
+    _set_stage(focus_z="Z1")
     widget.start_mapping()
     assert widget.status.text() == "Piezo Z and Focus Z must be different stages"
     assert tasks() == []
@@ -1811,17 +1826,36 @@ def test_pl_mapping_widget_failed_tilt_check_starts_no_map(
     assert started == ["Tilt check", "Tilt check"]
 
 
-def test_pl_mapping_widget_tilt_check_and_map(
-    qtbot,
-    tilt_widget: PLMappingWidget,
-    mmcore: CMMCorePlus,
-    monkeypatch,
-    tmp_path: Path,
+def test_pl_mapping_widget_shows_why_the_tilt_check_failed(
+    tilt_widget: PLMappingWidget, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Run a tilt check and a map with the real worker threads."""
     widget = tilt_widget
 
+    def start(_worker: Any, _config: PLMapConfig, task: str) -> None:
+        widget._task = task
+
+    monkeypatch.setattr(widget, "_start_worker", start)
+    widget.check_tilt()
+    widget._on_failed("No clear maximum of the PL signal")
+    widget._on_finished("error")
+    assert widget.tilt_group.result.text() == (
+        "Failed: No clear maximum of the PL signal"
+    )
+
+
+def _fake_tilted_sample(
+    widget: PLMappingWidget,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    on_image: Callable[[], None] = lambda: None,
+) -> None:
+    """Make the demo camera see a tilted sample, and set up a small map."""
+    # the demo piezo has no limits of its own: give it room for the sample
+    Settings.instance().update(pl_map_piezo_z_max_um=100.0)
+
     def image(*_: object) -> np.ndarray:
+        on_image()
         x, y = mmcore.getXYPosition("XY")
         in_focus = 50 + 0.5 * x - 0.2 * y
         signal = 500 / (1 + ((mmcore.getPosition("Z1") - in_focus) / 10) ** 2)
@@ -1843,8 +1877,64 @@ def test_pl_mapping_widget_tilt_check_and_map(
     widget.tilt_group.enabled.setChecked(True)
     widget.path.setText(str(tmp_path / "tilt-map.h5"))
 
+
+def test_pl_mapping_widget_stop_tilt_check(
+    qtbot: QtBot,
+    tilt_widget: PLMappingWidget,
+    mmcore: CMMCorePlus,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The Check tilt button stops a running check and the stages go back."""
+    widget = tilt_widget
+    images: list[None] = []
+    _fake_tilted_sample(
+        widget, mmcore, monkeypatch, tmp_path, lambda: images.append(None)
+    )
+    for stage, z in (("Z", 7.0), ("Z1", 33.0)):
+        mmcore.setPosition(stage, z)
+        mmcore.waitForDevice(stage)
+    start = tuple(mmcore.getXYPosition("XY"))
+    button = widget.tilt_group.check_button
+
+    # a map that waits for the check is not started either
     widget.start_mapping()
-    assert not widget.tilt_group.isEnabled()
+    assert button.text() == "Stop tilt check"
+    qtbot.waitUntil(lambda: len(images) > 15, timeout=10_000)
+    assert widget._worker is not None
+    button.click()
+    assert not button.isEnabled()  # until the stages are back
+    qtbot.waitUntil(
+        lambda: widget.status.text() == "Tilt check canceled", timeout=10_000
+    )
+    assert widget._worker.wait(5000)
+
+    assert button.text() == "Check tilt"
+    assert button.isEnabled() and widget.tilt_group.enabled.isEnabled()
+    assert widget.tilt_group.result.text() == "Not checked"
+    assert widget.start_button.isEnabled()
+    assert tuple(mmcore.getXYPosition("XY")) == pytest.approx(start, abs=0.1)
+    assert mmcore.getPosition("Z") == pytest.approx(7.0, abs=0.01)
+    assert mmcore.getPosition("Z1") == pytest.approx(33.0, abs=0.01)
+    assert not (tmp_path / "tilt-map.h5").exists()
+
+
+def test_pl_mapping_widget_tilt_check_and_map(
+    qtbot,
+    tilt_widget: PLMappingWidget,
+    mmcore: CMMCorePlus,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    """Run a tilt check and a map with the real worker threads."""
+    widget = tilt_widget
+    _fake_tilted_sample(widget, mmcore, monkeypatch, tmp_path)
+
+    widget.start_mapping()
+    # the tilt is checked first: only its button can be used, to stop it
+    assert widget.tilt_group.check_button.text() == "Stop tilt check"
+    assert widget.tilt_group.check_button.isEnabled()
+    assert not widget.tilt_group.enabled.isEnabled()
     qtbot.waitUntil(
         lambda: widget.status.text().startswith(("Mapping complete", "Error")),
         timeout=60_000,

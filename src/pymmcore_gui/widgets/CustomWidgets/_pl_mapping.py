@@ -81,7 +81,7 @@ from pymmcore_gui.widgets.CustomWidgets._pl_queue import (
     summarize,
 )
 from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
-    PL_STAGES_GROUP,
+    PL_STAGE_SETTING_PREFIX,
     POSITION_TOLERANCE_UM,
     STILL_UM,
     StageMover,
@@ -2049,6 +2049,17 @@ class _TiltGroup(QGroupBox):
         self.enabled.toggled.connect(self.changed)
         self.sweep_step.valueChanged.connect(self.changed)
 
+    def set_checking(self, checking: bool) -> None:
+        """Show whether a tilt check is running: then the button stops it."""
+        self.check_button.setText("Stop tilt check" if checking else "Check tilt")
+        self.check_button.setToolTip(
+            "Stop the tilt check and move the stages back to where they were"
+            if checking
+            else ""
+        )
+        for widget in (self.enabled, self.sweep_step):
+            widget.setEnabled(not checking)
+
 
 @dataclass(frozen=True)
 class _Conditions:
@@ -2384,7 +2395,7 @@ class PLMappingWidget(QWidget):
         self.browse_button.clicked.connect(self._choose_path)
         self.start_button.clicked.connect(self.start_mapping)
         self.background_button.clicked.connect(self.get_background)
-        self.tilt_group.check_button.clicked.connect(lambda: self.check_tilt())
+        self.tilt_group.check_button.clicked.connect(self._on_check_button)
         self.sweep_group.find_button.clicked.connect(lambda: self.find_times())
         self.sweep_group.timeTyped.connect(self._on_time_typed)
         self.queue_group.add_button.clicked.connect(lambda: self.add_to_queue())
@@ -2398,9 +2409,6 @@ class PLMappingWidget(QWidget):
         self._preferred_excitation = ""
         self.excitation.activated.connect(self._on_excitation_chosen)
         self._mmc.events.systemConfigurationLoaded.connect(self._on_config_loaded)
-        self._mmc.events.configDefined.connect(self._on_config_changed)
-        self._mmc.events.configDeleted.connect(self._on_config_changed)
-        self._mmc.events.configGroupDeleted.connect(self._on_config_changed)
         self._mmc.events.configSet.connect(self._on_preset_selected)
         if isinstance(self._mmc, GuardedCore):
             self._mmc.guard_signals.homed.connect(self._on_homed)
@@ -2455,7 +2463,7 @@ class PLMappingWidget(QWidget):
                 break
 
     def refresh_stages(self) -> None:
-        """Read which stages to use from the config file and show them."""
+        """Read which stages to use from the Settings and show them."""
         stages = read_pl_stages(self._mmc)
         for group, role in (
             (self.sample_group, "sample_xy"),
@@ -2504,12 +2512,13 @@ class PLMappingWidget(QWidget):
         settings = Settings.instance()
         return (settings.pl_map_piezo_z_min_um, settings.pl_map_piezo_z_max_um)
 
-    def _on_config_changed(self, group: str, *_: object) -> None:
-        if group == PL_STAGES_GROUP:
-            self.refresh_stages()
-
     def _on_settings_changed(self, names: frozenset[str]) -> None:
-        prefixes = ("pl_map_tilt", "pl_map_piezo", "protected_z_stage")
+        prefixes = (
+            "pl_map_tilt",
+            "pl_map_piezo",
+            PL_STAGE_SETTING_PREFIX,
+            "protected_z_stage",
+        )
         if any(name.startswith(prefixes) for name in names):
             self.refresh_stages()
 
@@ -2785,9 +2794,16 @@ class PLMappingWidget(QWidget):
 
     def check_tilt(self) -> None:
         """Measure the tilt of the sample over the scan area."""
-        self._attempt(
-            lambda: self._start_tilt_check(self._configuration(light=False, save=False))
-        )
+
+        def start() -> None:
+            try:
+                self._start_tilt_check(self._configuration(light=False, save=False))
+            except (ValueError, OSError, RuntimeError) as exc:
+                # Also next to the button, as the status line is far below it.
+                self.tilt_group.result.setText(f"Could not start: {exc}")
+                raise
+
+        self._attempt(start)
 
     def find_times(self) -> None:
         """Find the integration time of the current power, or of all in the sweep."""
@@ -3253,6 +3269,28 @@ class PLMappingWidget(QWidget):
 
     # ------------------------------- tilt check -------------------------------
 
+    def _is_checking_tilt(self) -> bool:
+        return isinstance(self._worker, _PLTiltCheckWorker) and (
+            self._worker.isRunning()
+        )
+
+    def _on_check_button(self, *_: object) -> None:
+        if self._is_checking_tilt():
+            self.stop_tilt_check()
+        else:
+            self.check_tilt()
+
+    def stop_tilt_check(self) -> None:
+        """Stop a running tilt check; it moves the stages back where they were.
+
+        A map that was to start after the check is not started.
+        """
+        if not self._is_checking_tilt():
+            return
+        self.cancel_mapping()  # also drops what was to follow the check
+        self.tilt_group.check_button.setEnabled(False)  # until the stages are back
+        self.status.setText("Stopping the tilt check and moving the stages back")
+
     def _start_tilt_check(self, config: PLMapConfig) -> None:
         read_pl_stages(self._mmc).require("piezo_z", "focus_z")
         if config.piezo_z_stage == config.focus_z_stage:
@@ -3386,7 +3424,12 @@ class PLMappingWidget(QWidget):
             text += f": {summary}" if summary else ""
             self.status.setText(text + self._warning_text())
         if self._task == "Tilt check" and self._tilt is None:
-            self.tilt_group.result.setText("Not checked")
+            if status == "error" and self.status.text().startswith("Error:"):
+                # Next to the button, as the status line is far below it.
+                reason = self.status.text().removeprefix("Error:").strip()
+                self.tilt_group.result.setText(f"Failed: {reason}")
+            else:
+                self.tilt_group.result.setText("Not checked")
         self._update_time()
         following, self._next = self._next, None
         if following is not None and status == "complete":
@@ -3414,6 +3457,12 @@ class PLMappingWidget(QWidget):
             self.sweep_group,
         ):
             group.setEnabled(not acquiring)
+        # During a tilt check its button stays usable, to stop it.
+        checking = acquiring and isinstance(self._worker, _PLTiltCheckWorker)
+        if checking:
+            self.tilt_group.setEnabled(True)
+        self.tilt_group.check_button.setEnabled(True)
+        self.tilt_group.set_checking(checking)
         self.excitation.setEnabled(not acquiring)
         self.sample_name.setEnabled(not acquiring)
         self.exposure.setEnabled(not acquiring)

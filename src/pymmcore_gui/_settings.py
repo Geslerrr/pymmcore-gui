@@ -224,7 +224,7 @@ class SettingsV1(BaseMMSettings):
     """Positions at which PL mapping checks the tilt of the sample."""
     pl_map_piezo_z_min_um: float = 0.0
     """Lowest piezo Z position, if the stage does not report its own limits."""
-    pl_map_piezo_z_max_um: float = 100.0
+    pl_map_piezo_z_max_um: float = 20.0
     """Highest piezo Z position, if the stage does not report its own limits."""
     pl_map_retract_um: float | None = Field(default=None, gt=0)
     """How far PL mapping lowers Focus Z before it changes the objective.
@@ -232,6 +232,18 @@ class SettingsV1(BaseMMSettings):
     None means that this was not decided, so that it must not change the objective."""
     pl_map_timing: dict[str, float] = Field(default_factory=dict)
     """Measured durations, with which PL mapping estimates how long a map takes."""
+    # Stages that PL mapping uses for each role (see `PL_STAGE_ROLES`).
+    # None means not chosen yet.
+    pl_map_stage_sample_xy: str | None = None
+    """XY stage that moves the sample."""
+    pl_map_stage_spectro_xy: str | None = None
+    """XY stage that moves the spectrometer."""
+    pl_map_stage_piezo_xy: str | None = None
+    """Piezo XY stage that scans the map."""
+    pl_map_stage_piezo_z: str | None = None
+    """Piezo Z stage for fine focus."""
+    pl_map_stage_focus_z: str | None = None
+    """Coarse focus Z stage."""
     protected_z_stage: str | None = None
     """Z stage that is checked before it moves up. None means the focus device."""
     z_limit_um: float | None = None

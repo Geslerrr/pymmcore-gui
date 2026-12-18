@@ -103,7 +103,12 @@ def test_settings_dialog_restore_defaults(qtbot: QtBot, settings: Settings) -> N
         "pl_map_default_parameters_file": None,
         "pl_map_tilt_pattern": "corners_center",
         "pl_map_piezo_z_min_um": 0,
-        "pl_map_piezo_z_max_um": 100,
+        "pl_map_piezo_z_max_um": 20,
+        "pl_map_stage_sample_xy": None,
+        "pl_map_stage_spectro_xy": None,
+        "pl_map_stage_piezo_xy": None,
+        "pl_map_stage_piezo_z": None,
+        "pl_map_stage_focus_z": None,
         "protected_z_stage": None,
         "z_limit_um": None,
         "pl_map_retract_um": None,
@@ -201,6 +206,33 @@ def test_settings_dialog_safety(
     qtbot.addWidget(dialog)
     dialog.apply()
     assert settings.protected_z_stage == "other"
+
+
+def test_settings_dialog_pl_map_stages(
+    qtbot: QtBot, mmcore: CMMCorePlus, settings: Settings
+) -> None:
+    dialog = SettingsDialog(mmcore=mmcore)
+    qtbot.addWidget(dialog)
+    combos = dialog.pl_map_stages
+    xy = combos["pl_map_stage_sample_xy"]
+    z = combos["pl_map_stage_piezo_z"]
+    # only stages of the right kind are offered
+    assert [xy.itemData(i) for i in range(xy.count())] == [None, "XY"]
+    assert [z.itemData(i) for i in range(z.count())] == [None, "Z", "Z1"]
+
+    xy.setCurrentText("XY")
+    z.setCurrentText("Z1")
+    dialog.apply()
+    assert settings.pl_map_stage_sample_xy == "XY"
+    assert settings.pl_map_stage_piezo_z == "Z1"
+    assert settings.pl_map_stage_focus_z is None
+
+    # a stage that isn't in the current config is kept
+    settings.pl_map_stage_focus_z = "other"
+    dialog = SettingsDialog(mmcore=mmcore)
+    qtbot.addWidget(dialog)
+    dialog.apply()
+    assert settings.pl_map_stage_focus_z == "other"
 
 
 def test_settings_dialog_shows_100x_presets(qtbot: QtBot, mmcore: CMMCorePlus) -> None:

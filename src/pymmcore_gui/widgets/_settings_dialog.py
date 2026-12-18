@@ -25,6 +25,10 @@ from pymmcore_gui._qt.QtWidgets import (
 )
 from pymmcore_gui._settings import SETTINGS_FILE_NAME, Settings
 from pymmcore_gui._stage_guard import MAX_STEP_UP_UM, high_magnification_presets
+from pymmcore_gui.widgets.CustomWidgets._pl_stages import (
+    PL_STAGE_ROLES,
+    PL_STAGE_SETTING_PREFIX,
+)
 from pymmcore_gui.widgets.CustomWidgets._pl_tilt import TILT_PATTERNS
 
 if TYPE_CHECKING:
@@ -39,6 +43,7 @@ FIELDS = (
     "pl_map_tilt_pattern",
     "pl_map_piezo_z_min_um",
     "pl_map_piezo_z_max_um",
+    *(PL_STAGE_SETTING_PREFIX + key for key in PL_STAGE_ROLES),
     "protected_z_stage",
     "z_limit_um",
     "pl_map_retract_um",
@@ -57,6 +62,16 @@ def _tristate_combo(
     combo = QComboBox(parent)
     combo.addItems([undecided, yes, no])
     return combo
+
+
+def _set_stage(combo: QComboBox, stage: str | None) -> None:
+    """Select `stage` in a combo box whose first item stands for None."""
+    index = combo.findData(stage) if stage else 0
+    if index < 0:
+        # keep a stage that is not in the current config
+        combo.addItem(f"{stage} (not loaded)", stage)
+        index = combo.count() - 1
+    combo.setCurrentIndex(index)
 
 
 def _high_magnification_info(core: CMMCorePlus) -> str:
@@ -158,6 +173,18 @@ class SettingsDialog(QDialog):
             QLabel("Used only if the piezo Z stage does not report its range.", tilt)
         )
 
+        # PL MAP STAGES
+        self.pl_map_stages: dict[str, QComboBox] = {}
+        pl_stages = QGroupBox("PL map stages", self)
+        pl_stages_form = QFormLayout(pl_stages)
+        for key, role in PL_STAGE_ROLES.items():
+            combo = QComboBox(self)
+            combo.addItem("Not set", None)
+            for stage in mmcore.getLoadedDevicesOfType(role.device_type):
+                combo.addItem(stage, stage)
+            self.pl_map_stages[PL_STAGE_SETTING_PREFIX + key] = combo
+            pl_stages_form.addRow(f"{role.label}:", combo)
+
         # SAFETY
         self.protected_z_stage = QComboBox(self)
         self.protected_z_stage.addItem("Default stage in Stage Control", None)
@@ -237,6 +264,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(startup)
         layout.addWidget(acquisition)
+        layout.addWidget(pl_stages)
         layout.addWidget(tilt)
         layout.addWidget(safety)
         layout.addWidget(reporting)
@@ -263,6 +291,7 @@ class SettingsDialog(QDialog):
             "pl_map_tilt_pattern": self.pl_map_tilt_pattern.currentData(),
             "pl_map_piezo_z_min_um": self.pl_map_piezo_z_min_um.value(),
             "pl_map_piezo_z_max_um": self.pl_map_piezo_z_max_um.value(),
+            **{name: combo.currentData() for name, combo in self.pl_map_stages.items()},
             "protected_z_stage": self.protected_z_stage.currentData(),
             "z_limit_um": (
                 self.z_limit_um.value() if self.z_limit_enabled.isChecked() else None
@@ -304,8 +333,11 @@ class SettingsDialog(QDialog):
             self.pl_map_piezo_z_min_um.setValue(values["pl_map_piezo_z_min_um"])
         if "pl_map_piezo_z_max_um" in values:
             self.pl_map_piezo_z_max_um.setValue(values["pl_map_piezo_z_max_um"])
+        for name, combo in self.pl_map_stages.items():
+            if name in values:
+                _set_stage(combo, values[name])
         if "protected_z_stage" in values:
-            self._set_protected_z_stage(values["protected_z_stage"])
+            _set_stage(self.protected_z_stage, values["protected_z_stage"])
         if "z_limit_um" in values:
             z_limit = values["z_limit_um"]
             self.z_limit_enabled.setChecked(z_limit is not None)
@@ -327,14 +359,6 @@ class SettingsDialog(QDialog):
         spin.setDecimals(3)
         spin.setSuffix(" µm")
         return spin
-
-    def _set_protected_z_stage(self, stage: str | None) -> None:
-        index = self.protected_z_stage.findData(stage) if stage else 0
-        if index < 0:
-            # keep a stage that is not in the current config
-            self.protected_z_stage.addItem(f"{stage} (not loaded)", stage)
-            index = self.protected_z_stage.count() - 1
-        self.protected_z_stage.setCurrentIndex(index)
 
     def apply(self) -> None:
         """Apply the form to the global settings and write them to disk."""

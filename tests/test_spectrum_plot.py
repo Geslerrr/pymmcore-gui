@@ -106,25 +106,30 @@ def _y_tick_labels(preview: SpectrumPlotPreview) -> list[str]:
 def test_sci_y_toggle(preview: SpectrumPlotPreview) -> None:
     preview.append(np.linspace(1, 12000, 50)[None, :])
 
-    # on by default: scientific labels on a linear axis
-    assert preview._sci_y.isChecked()
-    assert all("e+" in label for label in _y_tick_labels(preview))
-
-    preview._sci_y.setChecked(False)  # plain numbers, no exponent or offset
+    # off by default: plain numbers, no exponent or offset
+    assert not preview._sci_y.isChecked()
     labels = _y_tick_labels(preview)
     assert labels
     assert all("e" not in label for label in labels)
     assert preview.axes.yaxis.get_offset_text().get_text() == ""
 
-    preview._log_y.setChecked(True)  # plain on a log axis: 10, 100, 1000 ...
-    assert "1000" in _y_tick_labels(preview)
+    preview._sci_y.setChecked(True)  # scientific on a linear axis: 1.2e+03
+    assert all("e+" in label for label in _y_tick_labels(preview))
+    preview._sci_y.setChecked(False)
 
-    preview._sci_y.setChecked(True)  # scientific on a log axis: 10^3
+    # Log Y on turns Sci Y on: 10^3
+    preview._log_y.setChecked(True)
+    assert preview._sci_y.isChecked()
     assert any("10^{3}" in label for label in _y_tick_labels(preview))
 
-    # the choice survives switching Log Y off again
+    preview._sci_y.setChecked(False)  # plain on a log axis: 10, 100, 1000 ...
+    assert "1000" in _y_tick_labels(preview)
+
+    # Log Y off turns Sci Y off again
+    preview._log_y.setChecked(True)
     preview._log_y.setChecked(False)
-    assert all("e+" in label for label in _y_tick_labels(preview))
+    assert not preview._sci_y.isChecked()
+    assert all("e" not in label for label in _y_tick_labels(preview))
 
 
 def test_auto_y_off_keeps_range(preview: SpectrumPlotPreview) -> None:

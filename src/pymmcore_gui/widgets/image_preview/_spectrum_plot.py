@@ -183,10 +183,10 @@ class SpectrumPlotPreview(ImagePreviewBase):
         self._log_y.toggled.connect(self._on_log_toggled)
         rows[1].addWidget(self._log_y)
 
-        # Scientific notation for the Y tick labels (on by default): 1.2e+03 on a
-        # linear axis, 10^3 on a log axis. Off: plain numbers (1200, 1000).
+        # Scientific notation for the Y tick labels (off by default; turned on and
+        # off together with Log Y): 1.2e+03 on a linear axis, 10^3 on a log axis.
+        # Off: plain numbers (1200, 1000).
         self._sci_y = QCheckBox("Sci Y", self)
-        self._sci_y.setChecked(True)
         self._sci_y.toggled.connect(self._on_sci_toggled)
         rows[1].addWidget(self._sci_y)
         self._apply_y_format()
@@ -443,6 +443,11 @@ class SpectrumPlotPreview(ImagePreviewBase):
 
     def _on_log_toggled(self, on: bool) -> None:
         self.axes.set_yscale("log" if on else "linear")
+        # Sci Y follows Log Y: on with a log axis, off with a linear one. The user
+        # can still change it afterwards; the next Log Y toggle sets it again.
+        self._sci_y.blockSignals(True)
+        self._sci_y.setChecked(on)
+        self._sci_y.blockSignals(False)
         self._apply_y_format()  # changing the scale resets the tick formatters
         if self._auto_y.isChecked():
             self._auto_scale_y(force=True)

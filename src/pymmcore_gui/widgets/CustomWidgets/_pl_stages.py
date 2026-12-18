@@ -1,4 +1,4 @@
-"""Stages used by PL mapping: their roles in the config file, and reliable moves."""
+"""Stages used by PL mapping: their roles in the Settings, and reliable moves."""
 
 from __future__ import annotations
 
@@ -19,36 +19,44 @@ logger = logging.getLogger(__name__)
 # ------------------------------- stage roles -------------------------------
 
 PL_STAGES_GROUP = "PLMapStages"
-"""Config group that says which stage PL mapping uses for what."""
+"""Config group that older config files used to name the PL mapping stages.
+
+It is no longer read, but it is still hidden from the config groups table."""
 
 
 @dataclass(frozen=True)
-class _Role:
-    preset: str
+class PLStageRole:
+    """A stage that PL mapping uses for one purpose."""
+
+    label: str
     device_type: DeviceType
-    core_property: str
 
     @property
-    def config_line(self) -> str:
-        """Line to add to the config file to assign this role."""
-        return (
-            f"ConfigGroup,{PL_STAGES_GROUP},{self.preset},Core,"
-            f"{self.core_property},<stage name>"
-        )
+    def kind(self) -> str:
+        return "an XY stage" if self.device_type == DeviceType.XYStage else "a Z stage"
 
 
-_ROLES: dict[str, _Role] = {
-    "sample_xy": _Role("Sample XY", DeviceType.XYStage, "XYStage"),
-    "spectro_xy": _Role("Spectro XY", DeviceType.XYStage, "XYStage"),
-    "piezo_xy": _Role("Piezo XY", DeviceType.XYStage, "XYStage"),
-    "piezo_z": _Role("Piezo Z", DeviceType.Stage, "Focus"),
-    "focus_z": _Role("Focus Z", DeviceType.Stage, "Focus"),
+PL_STAGE_ROLES: dict[str, PLStageRole] = {
+    "sample_xy": PLStageRole("Sample XY", DeviceType.XYStage),
+    "spectro_xy": PLStageRole("Spectro XY", DeviceType.XYStage),
+    "piezo_xy": PLStageRole("Piezo XY", DeviceType.XYStage),
+    "piezo_z": PLStageRole("Piezo Z", DeviceType.Stage),
+    "focus_z": PLStageRole("Focus Z", DeviceType.Stage),
 }
+"""Roles, keyed by the name of their field in `PLStages`."""
+
+PL_STAGE_SETTING_PREFIX = "pl_map_stage_"
+"""The stage of role `key` is in the setting `PL_STAGE_SETTING_PREFIX + key`.
+
+They are in the Settings rather than in the config file: a config group would
+show up among the presets, where choosing one changes the current XY or focus
+stage of the whole application.
+"""
 
 
 @dataclass(frozen=True)
 class PLStages:
-    """Stage of each PL mapping role; empty if the config file does not set it."""
+    """Stage of each PL mapping role; empty if the Settings do not give a usable one."""
 
     sample_xy: str = ""
     spectro_xy: str = ""
@@ -66,46 +74,27 @@ class PLStages:
 
 
 def read_pl_stages(mmc: CMMCorePlus) -> PLStages:
-    """Read the stages used by PL mapping from the `PLMapStages` config group."""
-    if PL_STAGES_GROUP in mmc.getAvailableConfigGroups():
-        presets = {
-            str(name).strip().casefold(): str(name)
-            for name in mmc.getAvailableConfigs(PL_STAGES_GROUP)
-        }
-    else:
-        presets = {}
-    loaded = [str(device) for device in mmc.getLoadedDevices()]
+    """Read the stages used by PL mapping from the Settings."""
+    from pymmcore_gui._settings import Settings
+
+    settings = Settings.instance()
+    loaded = {str(device) for device in mmc.getLoadedDevices()}
     stages: dict[str, str] = {}
     problems: dict[str, str] = {}
-    for key, role in _ROLES.items():
-        preset = presets.get(role.preset.casefold())
-        if preset is None:
+    for key, role in PL_STAGE_ROLES.items():
+        name = getattr(settings, PL_STAGE_SETTING_PREFIX + key) or ""
+        if not name:
             problems[key] = (
-                f"No {role.preset} stage is set. Add this line to the config file: "
-                f"{role.config_line}"
+                f"No {role.label} stage is chosen. Choose it in the Settings, "
+                "under PL map stages"
             )
-            continue
-        # "Core" settings (XYStage, Focus) name the stage in their value.
-        names = [
-            value if device.casefold() == "core" else device
-            for device, _, value in _config_settings(
-                mmc.getConfigData(PL_STAGES_GROUP, preset)
+        elif name in loaded and mmc.getDeviceType(name) == role.device_type:
+            stages[key] = name
+        else:
+            problems[key] = (
+                f"{role.label} is set to {name!r} in the Settings, which is not "
+                f"{role.kind} that is loaded"
             )
-        ]
-        valid = [
-            name
-            for name in names
-            if name in loaded and mmc.getDeviceType(name) == role.device_type
-        ]
-        if valid:
-            stages[key] = valid[0]
-            continue
-        kind = "an XY stage" if role.device_type == DeviceType.XYStage else "a Z stage"
-        problems[key] = (
-            f"{role.preset} in the config group {PL_STAGES_GROUP} is set to "
-            f"{', '.join(map(repr, names)) or 'nothing'}, which is not {kind} that "
-            "is loaded"
-        )
     return PLStages(**stages, problems=problems)
 
 

@@ -14,6 +14,7 @@ import pytest
 from pymmcore_plus import DeviceType
 
 from pymmcore_gui._qt.QtWidgets import QMainWindow, QMessageBox
+from pymmcore_gui._settings import Settings
 from pymmcore_gui._stage_guard import install_stage_guard
 from pymmcore_gui.widgets.CustomWidgets import _pl_mapping, _pl_queue, _pl_stages
 from pymmcore_gui.widgets.CustomWidgets._pl_mapping import (
@@ -27,8 +28,6 @@ if TYPE_CHECKING:
 
     from pymmcore_plus import CMMCorePlus
     from pytestqt.qtbot import QtBot
-
-    from pymmcore_gui._settings import Settings
 
 PIXELS = 64
 FULL_SCALE = 65535
@@ -54,14 +53,13 @@ class SimulatedLab:
         for name in ("Spectro", "Piezo"):
             core.loadDevice(name, "DemoCamera", "DXYStage")
             core.initializeDevice(name)
-        for role, prop, stage in (
-            ("Sample XY", "XYStage", "XY"),
-            ("Spectro XY", "XYStage", "Spectro"),
-            ("Piezo XY", "XYStage", "Piezo"),
-            ("Piezo Z", "Focus", "Z1"),
-            ("Focus Z", "Focus", "Z"),
-        ):
-            core.defineConfig("PLMapStages", role, "Core", prop, stage)
+        Settings.instance().update(
+            pl_map_stage_sample_xy="XY",
+            pl_map_stage_spectro_xy="Spectro",
+            pl_map_stage_piezo_xy="Piezo",
+            pl_map_stage_piezo_z="Z1",
+            pl_map_stage_focus_z="Z",
+        )
         for group in ("Objective", "Objectives"):
             if group in core.getAvailableConfigGroups():
                 core.deleteConfigGroup(group)
@@ -192,6 +190,8 @@ def panel(
 ) -> PLMappingWidget:
     """A panel set up for maps of 3 x 3 sample positions with 2 x 2 spectra each."""
     settings.pl_map_retract_um = 100.0
+    # the simulated sample is in focus with the piezo at 50 µm (see FOCUS)
+    settings.pl_map_piezo_z_max_um = 100.0
     widget = PLMappingWidget(mmcore=lab.core)
     qtbot.addWidget(widget)
     widget.mode.setCurrentIndex(widget.mode.findData("piezo"))
@@ -725,7 +725,7 @@ def test_estimate_of_a_single_map(
     panel.sample_group.width.setValue(1_000_000)
     panel.sample_group.step.setValue(0.001)
     assert "never" in panel.time_label.text()
-    lab.core.deleteConfigGroup("PLMapStages")
+    Settings.instance().update(pl_map_stage_sample_xy=None)  # no stage chosen
     assert panel.time_label.text() == ""
 
 
