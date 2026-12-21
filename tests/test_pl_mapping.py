@@ -1080,8 +1080,12 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore) -> None:
     widget._set_acquiring(True)
     assert not widget.mode.isEnabled()
     assert not widget.piezo_group.isEnabled()
+    # a section cannot be collapsed (switched off) while something is recorded
+    for section in (widget.tilt_section, widget.sweep_section, widget.queue_section):
+        assert not section.header.isEnabled()
     widget._set_acquiring(False)
     assert widget.mode.isEnabled()
+    assert widget.tilt_section.header.isEnabled()
 
 
 class _FakeShutterCore(_FakeCore):
@@ -1247,6 +1251,82 @@ def test_pl_mapping_parameters_persist_between_sessions(
     restored = PLMappingWidget(mmcore=mmcore)
     qtbot.addWidget(restored)
     assert restored.parameters() == widget.parameters()
+
+
+def test_pl_mapping_sections_collapse_and_persist(
+    qtbot, mmcore, settings: Settings
+) -> None:
+    """A collapsed section leaves its title line, and is collapsed next time."""
+    widget = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(widget)
+    widget.show()
+    for section in (widget.tilt_section, widget.sweep_section, widget.queue_section):
+        assert section.expanded()
+        assert section.group.isVisible()
+    # the title is shown once, on the header
+    assert widget.tilt_section.header.text() == "Tilt correction"
+    assert widget.tilt_group.title() == ""
+
+    widget.tilt_section.header.click()
+    widget.queue_section.header.click()
+    assert not widget.tilt_section.expanded()
+    assert widget.tilt_section.header.isVisible()
+    assert not widget.tilt_group.isVisible()
+    assert widget.tilt_section.header.text() == "Tilt correction (off)"
+    assert not widget.queue_group.isVisible()
+    assert widget.queue_section.header.text() == "Queue"
+    assert settings.pl_map_collapsed == {"tilt", "queue"}
+
+    restored = PLMappingWidget(mmcore=mmcore)
+    qtbot.addWidget(restored)
+    restored.show()
+    assert not restored.tilt_section.expanded()
+    assert not restored.tilt_group.isVisible()
+    assert restored.sweep_section.expanded()
+    assert not restored.queue_section.expanded()
+
+    # names that this version does not know are kept
+    settings.pl_map_collapsed.add("future")
+    restored.tilt_section.header.click()
+    assert restored.tilt_group.isVisible()
+    assert settings.pl_map_collapsed == {"queue", "future"}
+
+
+def test_pl_mapping_collapsed_sections_are_not_used(
+    tilt_widget: PLMappingWidget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A collapsed tilt correction or power sweep is off, but keeps its settings."""
+    widget = tilt_widget
+    monkeypatch.setattr(widget, "_tilt_check_seconds", lambda _config: 120.0)
+    widget.tilt_group.enabled.setChecked(True)
+    widget.sweep_group.enabled.setChecked(True)
+    widget.sweep_group.powers.setText("1, 2")
+    assert widget._uses_tilt()
+    assert widget._uses_sweep()
+    text = widget.time_label.text()
+    assert "at most" in text, text
+    assert "for tilt check" in text
+
+    widget.tilt_section.header.click()
+    widget.sweep_section.header.click()
+    assert not widget._uses_tilt()
+    assert not widget._uses_sweep()
+    text = widget.time_label.text()
+    assert text.startswith("Estimated time: "), text
+    assert "at most" not in text
+    assert "tilt check" not in text
+    config = widget._configuration(light=False, save=False)
+    tilt_s, measure_s, known = widget._estimate(config)
+    assert (tilt_s, known) == (0.0, {})
+    single = widget._map_size(config).map_s(widget._timing, config.exposure_ms)
+    assert measure_s == pytest.approx(single)
+    params = widget.parameters()
+    assert params["tilt_correction"] is True
+    assert params["power_sweep"] is True
+
+    widget.sweep_section.header.click()
+    assert widget._uses_sweep()
+    assert not widget._uses_tilt()
 
 
 def test_pl_mapping_default_parameters_file_wins_on_startup(

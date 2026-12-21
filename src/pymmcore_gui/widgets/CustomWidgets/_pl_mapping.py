@@ -41,9 +41,12 @@ from pymmcore_gui._qt.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QSpacerItem,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -2296,6 +2299,66 @@ class _SweepGroup(QGroupBox):
         self.timeTyped.emit(power, exposure if math.isfinite(exposure) else 0.0)
 
 
+class _Section(QWidget):
+    """A group box that collapses to its title line when that line is clicked."""
+
+    toggled = Signal(bool)
+    """Emitted with whether the section is expanded, when the user changes that."""
+
+    def __init__(
+        self,
+        group: QGroupBox,
+        key: str,
+        parent: QWidget | None = None,
+        *,
+        off_when_collapsed: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.key = key
+        """Name of the section in `Settings.pl_map_collapsed`."""
+        self.group = group
+        self._title = group.title()
+        self._off_when_collapsed = off_when_collapsed
+        group.setTitle("")  # the header shows it
+        # (not checkable: a checked button would look pressed)
+        self.header = QToolButton(self)
+        self.header.setAutoRaise(True)
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        font = self.header.font()
+        font.setBold(True)
+        self.header.setFont(font)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.header)
+        layout.addWidget(group)
+        self._expanded = True
+        self.set_expanded(True)
+        self.header.clicked.connect(self._on_clicked)
+
+    def expanded(self) -> bool:
+        """Return whether the group box is shown, rather than only its title."""
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Expand or collapse the section, without emitting `toggled`."""
+        self._expanded = expanded
+        self.group.setVisible(expanded)
+        self.header.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        off = self._off_when_collapsed and not expanded
+        self.header.setText(f"{self._title} (off)" if off else self._title)
+        tip = "Click to collapse" if expanded else "Click to show"
+        if self._off_when_collapsed:
+            tip += ". Not used while collapsed."
+        self.header.setToolTip(tip)
+
+    def _on_clicked(self) -> None:
+        self.set_expanded(not self._expanded)
+        self.toggled.emit(self._expanded)
+
+
 _Worker = (
     _PLMapWorker
     | _PLBackgroundWorker
@@ -2366,6 +2429,20 @@ class PLMappingWidget(QWidget):
         self.sweep_group = _SweepGroup(self)
         self.queue_group = QueueGroup(self)
         self.queue_group.set_timing(self._timing)
+        # Sections that can be collapsed to their title line. A collapsed tilt
+        # correction or power sweep is not used; its settings are kept.
+        self.tilt_section = _Section(
+            self.tilt_group, "tilt", self, off_when_collapsed=True
+        )
+        self.sweep_section = _Section(
+            self.sweep_group, "sweep", self, off_when_collapsed=True
+        )
+        self.queue_section = _Section(self.queue_group, "queue", self)
+        self._sections = (self.tilt_section, self.sweep_section, self.queue_section)
+        collapsed = Settings.instance().pl_map_collapsed
+        for section in self._sections:
+            section.set_expanded(section.key not in collapsed)
+            section.toggled.connect(self._on_section_toggled)
         self.excitation = QComboBox(self)
         self.sample_name = QLineEdit(self)
         self.sample_name.setPlaceholderText("P2137")
@@ -2434,14 +2511,22 @@ class PLMappingWidget(QWidget):
         layout.addWidget(self.sample_group)
         layout.addWidget(self.spectro_group)
         layout.addWidget(self.piezo_group)
-        layout.addWidget(self.tilt_group)
-        layout.addWidget(self.sweep_group)
+        layout.addWidget(self.tilt_section)
+        layout.addWidget(self.sweep_section)
         layout.addLayout(form)
         layout.addLayout(buttons)
         layout.addWidget(self.time_label)
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
-        layout.addWidget(self.queue_group)
+        layout.addWidget(self.queue_section)
+        # Room to spare goes to the queue table, or (when the queue is collapsed) is
+        # left empty at the bottom, rather than spread between the rows.
+        self._layout = layout
+        self._tail = QSpacerItem(
+            0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding
+        )
+        layout.addItem(self._tail)
+        self._fit_layout()
 
         self.browse_button.clicked.connect(self._choose_path)
         self.start_button.clicked.connect(self.start_mapping)
@@ -2775,6 +2860,27 @@ class PLMappingWidget(QWidget):
             "and save one numbered background spectrum per Spectro position"
         )
 
+    def _on_section_toggled(self, *_: object) -> None:
+        """Remember which sections are collapsed, and show what that changes."""
+        settings = Settings.instance()
+        known = {section.key for section in self._sections}
+        collapsed = {
+            section.key for section in self._sections if not section.expanded()
+        }
+        # keep the names that this version does not know
+        if settings.update(
+            pl_map_collapsed=collapsed | (settings.pl_map_collapsed - known)
+        ):
+            self._flush_timer.start()
+        self._fit_layout()
+        self._update_time()
+
+    def _fit_layout(self) -> None:
+        """Give the room that is left to the queue, or to the space at the bottom."""
+        queue = self.queue_section.expanded()
+        self._layout.setStretchFactor(self.queue_section, int(queue))
+        self._layout.setStretch(self._layout.indexOf(self._tail), int(not queue))
+
     def _choose_path(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self, "Save PL map", self.path.text(), "HDF5 files (*.h5)"
@@ -2824,7 +2930,10 @@ class PLMappingWidget(QWidget):
         return config
 
     def _uses_tilt(self) -> bool:
-        return self.tilt_group.enabled.isChecked()
+        return self.tilt_section.expanded() and self.tilt_group.enabled.isChecked()
+
+    def _uses_sweep(self) -> bool:
+        return self.sweep_section.expanded() and self.sweep_group.enabled.isChecked()
 
     # -------------------------------- actions --------------------------------
 
@@ -2857,7 +2966,7 @@ class PLMappingWidget(QWidget):
 
         def find(config: PLMapConfig) -> None:
             group = self.sweep_group
-            sweep = group.enabled.isChecked()
+            sweep = self._uses_sweep()
             self._find_times(config, group.power_list() if sweep else None)
 
         self._attempt(lambda: self._with_tilt(self._configuration(save=False), find))
@@ -2889,7 +2998,7 @@ class PLMappingWidget(QWidget):
         whether `then` records the maps, for the time that is shown.
         """
         config = self._configuration()
-        if self.sweep_group.enabled.isChecked():
+        if self._uses_sweep():
             powers = self.sweep_group.power_list()
             _check_powers(self._mmc, config.excitation_device, powers)
         measure_s: float | None = None
@@ -2967,7 +3076,7 @@ class PLMappingWidget(QWidget):
     ) -> None:
         """Call `then` with the power and the integration time of every map."""
         group = self.sweep_group
-        if not group.enabled.isChecked():
+        if not self._uses_sweep():
             then(config, ())
             return
         powers = group.power_list()
@@ -3267,7 +3376,7 @@ class PLMappingWidget(QWidget):
         """
         size, timing, group = self._map_size(config), self._timing, self.sweep_group
         tilt_s = self._tilt_check_seconds(config) if self._tilt_needed(config) else 0.0
-        if not group.enabled.isChecked():
+        if not self._uses_sweep():
             return tilt_s, size.map_s(timing, config.exposure_ms), {}
         known = group.known(self._conditions(config))
         seconds = 0.0
@@ -3304,7 +3413,7 @@ class PLMappingWidget(QWidget):
             seconds = tilt_s + measure_s
             duration = format_duration(seconds) + self._split_times(tilt_s, measure_s)
             group = self.sweep_group
-            if group.enabled.isChecked() and set(group.power_list()) - known.keys():
+            if self._uses_sweep() and set(group.power_list()) - known.keys():
                 text = (
                     f"Estimated time: at most {duration}, as the integration times "
                     "are not known yet"
@@ -3646,6 +3755,9 @@ class PLMappingWidget(QWidget):
             self.sweep_group,
         ):
             group.setEnabled(not acquiring)
+        # Collapsing a section switches it off: not while something is recorded.
+        for section in self._sections:
+            section.header.setEnabled(not acquiring)
         # During a tilt check its button stays usable, to stop it.
         checking = acquiring and isinstance(self._worker, _PLTiltCheckWorker)
         if checking:

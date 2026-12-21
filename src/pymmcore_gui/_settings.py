@@ -232,6 +232,10 @@ class SettingsV1(BaseMMSettings):
     None means that this was not decided, so that it must not change the objective."""
     pl_map_timing: dict[str, float] = Field(default_factory=dict)
     """Measured durations, with which PL mapping estimates how long a map takes."""
+    pl_map_collapsed: set[str] = Field(default_factory=set)
+    """PL mapping sections shown only as a title line ("tilt", "sweep", "queue").
+
+    A collapsed tilt correction or power sweep is not used."""
     # Stages that PL mapping uses for each role (see `PL_STAGE_ROLES`).
     # None means not chosen yet.
     pl_map_stage_sample_xy: str | None = None
