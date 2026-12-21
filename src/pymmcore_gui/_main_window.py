@@ -17,6 +17,7 @@ from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtGui import QAction, QCloseEvent, QGuiApplication, QIcon
 from pymmcore_gui._qt.QtOpenGLWidgets import QOpenGLWidget
 from pymmcore_gui._qt.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QDialog,
     QMainWindow,
@@ -32,7 +33,11 @@ from pymmcore_gui.widgets.CustomWidgets._custom_menu import CustomMenu
 from ._ndv_viewers import NDVViewersManager
 from ._notification_manager import NotificationManager
 from ._settings import Settings
-from ._stage_guard import StageMoveRefusedError, install_stage_guard
+from ._stage_guard import (
+    StageMoveRefusedError,
+    install_stage_guard,
+    next_refusal_number,
+)
 from .actions import CoreAction, QCoreAction, WidgetAction, WidgetActionInfo
 from .actions._action_info import ActionInfo
 from .widgets._custom_log import CustomLog
@@ -129,6 +134,21 @@ def _create_window_menu(mmc: CMMCorePlus, parent: MicroManagerGUI) -> QMenu:
     return menu
 
 
+def _release_held_buttons() -> None:
+    """Release the buttons that repeat while held down, such as the stage arrows.
+
+    A message box blocks the window, so the mouse release never reaches them: they
+    would go on repeating while it is open, and after it is closed.
+    """
+    for widget in QApplication.allWidgets():
+        if (
+            isinstance(widget, QAbstractButton)
+            and widget.autoRepeat()
+            and widget.isDown()
+        ):
+            widget.setDown(False)  # stops the repeating, without a click
+
+
 class MicroManagerGUI(QMainWindow):
     """Micro-Manager minimal GUI."""
 
@@ -194,6 +214,8 @@ class MicroManagerGUI(QMainWindow):
         self._owns_mmcore = mmcore is None
         self._mmc = install_stage_guard(mmcore or CMMCorePlus.instance())
         self._showing_refused_move = False
+        # refusals with a lower number were made before the user last answered
+        self._refusals_answered = 0
         # queued, so that a message never opens in the middle of a move
         self._mmc.guard_signals.moveRefused.connect(
             self._on_move_refused, Qt.ConnectionType.QueuedConnection
@@ -609,9 +631,11 @@ class MicroManagerGUI(QMainWindow):
     def _on_move_refused(self, error: StageMoveRefusedError) -> None:
         """Ask whether to make a stage move that was refused, or say that it was."""
         # opening the message takes the focus from the position box that asked for the
-        # move, which makes it ask again
-        if self._showing_refused_move:
+        # move, which makes it ask again. A held arrow asks again every 100 ms: the
+        # user has answered for those too.
+        if self._showing_refused_move or error.number < self._refusals_answered:
             return
+        _release_held_buttons()
 
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
@@ -631,11 +655,14 @@ class MicroManagerGUI(QMainWindow):
             box.exec()
         finally:
             self._showing_refused_move = False
+            self._refusals_answered = next_refusal_number()
             box.deleteLater()
 
         if error.retry is not None and box.clickedButton() is move_anyway:
             with self._mmc.confirmed_moves():
                 error.retry()
+        else:
+            self._mmc.clear_queued_moves()
 
     def _on_exception(self, exc: BaseException) -> None:
         """Show a notification when an exception is raised."""
