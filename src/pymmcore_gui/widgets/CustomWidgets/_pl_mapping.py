@@ -3030,16 +3030,22 @@ class PLMappingWidget(QWidget):
         if not self._uses_tilt():
             then(config)
             return
-        if (tilt := self._valid_tilt(config)) is not None:
+        again = ""  # why a tilt check that was made is not used
+        if not (problem := self._tilt_problem(config)):
+            assert self._tilt is not None
             age = self._tilt_age()
             use = True if age < TILT_REUSE_S else self._confirm_tilt_reuse(age)
             if use is None:
                 self.status.setText("Nothing was started")
                 return
             if use:
-                then(replace(config, tilt=tilt))
+                then(replace(config, tilt=self._tilt[1]))
                 return
-        self._start_tilt_check(config, measure_s)
+        elif self._tilt is not None:
+            again = problem
+            logger.info("The tilt is checked again: %s", problem)
+            self._warnings.append(f"the tilt was checked again, as {problem}")
+        self._start_tilt_check(config, measure_s, again=again)
 
         def go_on() -> None:
             assert self._tilt is not None
@@ -3367,7 +3373,7 @@ class PLMappingWidget(QWidget):
         """Return whether the tilt is (probably) checked before a map."""
         if not self._uses_tilt():
             return False
-        if self._tilt is None or self._tilt[0] != self._tilt_key(config):
+        if self._tilt_problem(config):
             return True
         # "Check again" is what the user is offered first
         return self._tilt_age() >= TILT_REUSE_S
@@ -3556,9 +3562,12 @@ class PLMappingWidget(QWidget):
         self.status.setText("Stopping the tilt check and moving the stages back")
 
     def _start_tilt_check(
-        self, config: PLMapConfig, measure_s: float | None = None
+        self, config: PLMapConfig, measure_s: float | None = None, *, again: str = ""
     ) -> None:
-        """Start a tilt check. `measure_s` is how long a measurement after it takes."""
+        """Start a tilt check. `measure_s` is how long a measurement after it takes.
+
+        `again` says why the last tilt check is not used, if there is one.
+        """
         read_pl_stages(self._mmc).require("piezo_z", "focus_z")
         if config.piezo_z_stage == config.focus_z_stage:
             raise ValueError("Piezo Z and Focus Z must be different stages")
@@ -3574,7 +3583,9 @@ class PLMappingWidget(QWidget):
         self._tilt_key_pending = self._tilt_key(config)
         self._tilt_xy_pending = self._tilt_stage_positions(config)
         self.refresh_stages()
-        self.tilt_group.result.setText("Checking…")
+        self.tilt_group.result.setText(
+            f"Checking again, as {again}…" if again else "Checking…"
+        )
         self._following_s = measure_s
         try:
             self._start_worker(worker, config, "Tilt check")
@@ -3594,22 +3605,26 @@ class PLMappingWidget(QWidget):
             Settings.instance().pl_map_tilt_pattern,
         )
 
-    def _valid_tilt(self, config: PLMapConfig) -> TiltResult | None:
-        """Return the last tilt check if it still applies, else None."""
-        if self._tilt is None or self._tilt[0] != self._tilt_key(config):
-            return None
-        result = self._tilt[1]
+    def _tilt_problem(self, config: PLMapConfig) -> str:
+        """Return why the last tilt check does not apply (any more); "" if it does."""
+        if self._tilt is None:
+            return "the tilt was not checked yet"
         now = self._tilt_stage_positions(config)
-        if now.keys() != self._tilt_xy.keys():
-            return None
+        same_stages = now.keys() == self._tilt_xy.keys()
+        if self._tilt[0] != self._tilt_key(config) or not same_stages:
+            return "the scan or the stages changed since the last check"
         for stage, (x, y) in now.items():
             x0, y0 = self._tilt_xy[stage]
-            if max(abs(x - x0), abs(y - y0)) > POSITION_TOLERANCE_UM:
-                return None
-        refocused = abs(self._mmc.getPosition(config.focus_z_stage) - result.focus_z_um)
-        if refocused > STILL_UM:
-            return None
-        return result
+            moved = max(abs(x - x0), abs(y - y0))
+            if moved > POSITION_TOLERANCE_UM:
+                return f"{stage} moved by {moved:.2f} µm since the last check"
+        focus_z = self._mmc.getPosition(config.focus_z_stage)
+        moved = focus_z - self._tilt[1].focus_z_um
+        if abs(moved) > STILL_UM:
+            return (
+                f"{config.focus_z_stage} moved by {moved:+.2f} µm since the last check"
+            )
+        return ""
 
     def _tilt_stage_positions(
         self, config: PLMapConfig

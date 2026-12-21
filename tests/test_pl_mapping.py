@@ -1984,6 +1984,45 @@ def test_pl_mapping_widget_asks_before_using_an_old_tilt_check(
     assert len(asked) == 3
 
 
+def test_pl_mapping_widget_says_why_the_tilt_is_checked_again(
+    tilt_widget: PLMappingWidget, mmcore: CMMCorePlus, monkeypatch
+) -> None:
+    """A recent tilt check that no longer applies is not used, and the user sees why."""
+    widget = tilt_widget
+    started: list[str] = []
+
+    def start(_worker: Any, _config: PLMapConfig, task: str) -> None:
+        started.append(task)
+        widget._task = task
+
+    monkeypatch.setattr(widget, "_start_worker", start)
+    monkeypatch.setattr(widget, "_tilt_check_seconds", lambda _config: 120.0)
+    widget.tilt_group.enabled.setChecked(True)
+    focus_z = mmcore.getPosition("Z")
+    widget.start_mapping()
+    widget._on_tilt_checked(_tilt(focus_z_um=focus_z))
+    widget._on_finished("complete")
+    widget._on_finished("complete")
+    widget._update_time()
+    assert "tilt check" not in widget.time_label.text()
+
+    # Focus Z moved: the tilt plane is no longer in focus
+    mmcore.setPosition("Z", focus_z + 1.25)
+    mmcore.waitForDevice("Z")
+    widget._update_time()
+    assert "for tilt check" in widget.time_label.text()
+    started.clear()
+    widget.start_mapping()
+    assert started == ["Tilt check"]
+    reason = "Z moved by +1.25 µm since the last check"
+    assert widget.tilt_group.result.text() == f"Checking again, as {reason}…"
+    widget._on_tilt_checked(_tilt(focus_z_um=focus_z + 1.25))
+    widget._on_finished("complete")
+    assert started == ["Tilt check", "Mapping"]
+    widget._on_finished("complete")
+    assert f"the tilt was checked again, as {reason}" in widget.status.text()
+
+
 def test_pl_mapping_widget_shows_what_runs_and_how_long(
     tilt_widget: PLMappingWidget, mmcore: CMMCorePlus, monkeypatch
 ) -> None:
