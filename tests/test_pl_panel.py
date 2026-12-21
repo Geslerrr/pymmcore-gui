@@ -720,8 +720,12 @@ def test_estimate_of_a_single_map(
     panel.sample_group.step.setValue(1)  # 121 positions
     assert "Estimated time: 14 min" in panel.time_label.text()
     panel.tilt_group.enabled.setChecked(True)
-    panel.tilt_group.sweep_step.setValue(1)  # 6 sweeps of 103 spectra
-    assert "Estimated time: 25 min" in panel.time_label.text()
+    # one sweep of 51 spectra over the whole piezo range, and 5 short ones
+    panel.tilt_group.sweep_step.setValue(1)
+    assert panel.time_label.text().startswith(
+        "Estimated time: 16 min (2 min for tilt check + 14 min for measurement), "
+        "ends about "
+    )
     panel.sample_group.width.setValue(1_000_000)
     panel.sample_group.step.setValue(0.001)
     assert "never" in panel.time_label.text()

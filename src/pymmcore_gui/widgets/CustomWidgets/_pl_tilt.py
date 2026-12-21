@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,25 @@ MIN_SWEEP_POINTS = 10
 MAX_FOCUS_MOVES = 4
 # The maximum of a sweep must stand out from the noise by this factor.
 _MIN_CONTRAST = 8.0
+
+WINDOW_STEPS = 6
+"""Half width of a search window around the expected focus, in sweep steps."""
+_WINDOW_WIDTHS = 3.0
+"""Half width of a search window in half widths of the focus peak, once known."""
+_WINDOW_POINTS_PER_WIDTH = 3.0
+"""A window has at least this many positions per half width of the focus peak."""
+_MAX_SLIDES = 3
+"""How often a window follows a focus at its end, before the whole range is swept."""
+COARSE_FACTOR = 2
+"""The sweep over the whole piezo range has this many times the sweep step."""
+MAX_STEP_UP_UM = 10.0
+"""Largest move of the piezo up at once: the stage guard may protect it."""
+PROGRESS_EVERY = 5
+"""Progress is reported after this many spectra."""
+_CENTER_MARGIN = 0.15
+"""The tilt is centered in the piezo range if it comes closer to an end than this."""
+_CENTER_GAIN = 0.05
+"""... and if centering gains at least this part of the range on that side."""
 
 Point = tuple[float, float]
 
@@ -77,6 +97,20 @@ def piezo_z_range(
     return low, high, source
 
 
+def coarse_step(span_um: float, step_um: float) -> float:
+    """Return the step of a sweep over the whole piezo range of `span_um`."""
+    coarse = min(COARSE_FACTOR * step_um, MAX_STEP_UP_UM)
+    # enough positions to tell a maximum from the noise
+    coarse = min(coarse, span_um / (MIN_SWEEP_POINTS - 1))
+    return max(coarse, step_um)
+
+
+def _positions(low: float, high: float, step: float) -> np.ndarray:
+    """Return evenly spaced positions from `low` to `high`, at most `step` apart."""
+    steps = max(1, math.ceil((high - low) / step - 1e-9))
+    return np.linspace(low, high, steps + 1)
+
+
 @dataclass(frozen=True)
 class FocusPeak:
     """Maximum of the PL signal over a focus sweep."""
@@ -89,11 +123,17 @@ class FocusPeak:
     """-1 or 1 if the maximum is at the lowest or highest position, else 0."""
 
 
-def best_focus(z: Sequence[float], counts: Sequence[float]) -> FocusPeak:
+def best_focus(
+    z: Sequence[float] | np.ndarray,
+    counts: Sequence[float] | np.ndarray,
+    *,
+    require_contrast: bool = True,
+) -> FocusPeak:
     """Find the position of the highest signal in a focus sweep.
 
     The position is refined between steps by fitting a parabola to the top of the
-    peak.  Raise `NoFocusError` if the maximum does not stand out from the noise.
+    peak.  Raise `NoFocusError` if the maximum does not stand out from the noise (or,
+    without `require_contrast`, if the signal is the same everywhere).
     """
     z_um = np.asarray(z, dtype=np.float64)
     signal = np.asarray(counts, dtype=np.float64)
@@ -105,7 +145,7 @@ def best_focus(z: Sequence[float], counts: Sequence[float]) -> FocusPeak:
     contrast = float(np.ptp(signal))
     # Second differences are insensitive to the (smooth) shape of the peak.
     noise = 1.4826 * float(np.median(np.abs(np.diff(signal, n=2)))) / math.sqrt(6)
-    if contrast <= 0 or contrast < _MIN_CONTRAST * noise:
+    if contrast <= 0 or (require_contrast and contrast < _MIN_CONTRAST * noise):
         raise NoFocusError("No clear maximum of the PL signal: focus by hand first")
     peak = int(np.argmax(signal))
     top = float(signal[peak])
@@ -125,6 +165,25 @@ def best_focus(z: Sequence[float], counts: Sequence[float]) -> FocusPeak:
     best = z_um[peak] - b / (2 * a) if a < 0 else z_um[peak]
     best = float(np.clip(best, z_um[first], z_um[end]))
     return FocusPeak(best, top, contrast, 0)
+
+
+def half_width(
+    z: Sequence[float] | np.ndarray, counts: Sequence[float] | np.ndarray
+) -> float:
+    """Return the half width at half maximum of the highest peak of a sweep.
+
+    It is too small if the sweep does not reach half the maximum on both sides.
+    """
+    z_um = np.asarray(z, dtype=np.float64)
+    signal = np.asarray(counts, dtype=np.float64)
+    peak = int(np.argmax(signal))
+    threshold = signal[peak] - float(np.ptp(signal)) / 2
+    first, end = peak, peak
+    while first > 0 and signal[first - 1] >= threshold:
+        first -= 1
+    while end < signal.size - 1 and signal[end + 1] >= threshold:
+        end += 1
+    return float(z_um[end] - z_um[first]) / 2
 
 
 @dataclass(frozen=True)
@@ -184,6 +243,12 @@ class TiltResult:
     """Sample XY position when the check was started."""
     refocused_um: float | None = None
     """By how much the plane was shifted since, if the sample was refocused."""
+    focus_hwhm_um: float | None = None
+    """Half width at half maximum of the focus peak, if it was measured."""
+    centered_um: float = 0.0
+    """By how much moving Focus Z shifted the plane, to center it in the piezo range."""
+    not_centered: str = ""
+    """Why the plane could not be centered in the piezo range, if it was tried."""
 
     def describe(self) -> str:
         """Return a one-line summary for the user."""
@@ -194,6 +259,10 @@ class TiltResult:
         text += f", drift {self.drift_um:+.2f} µm"
         if self.focus_z_moved_um:
             text += f". Focus Z moved by {self.focus_z_moved_um:+.2f} µm"
+            if self.centered_um:
+                text += " (centered in the piezo range)"
+        if self.not_centered:
+            text += f". Not centered in the piezo range: {self.not_centered}"
         return text
 
     def metadata(self) -> dict[str, Any]:
@@ -213,12 +282,22 @@ class TiltStages:
     measure: Callable[[], float]
 
 
+_Sweep = tuple[np.ndarray, np.ndarray, FocusPeak]
+"""Positions and signal of a focus search, and the focus found in them."""
+
+
 class TiltCheck:
     """Measure the best focus at a few positions and fit a plane through them.
 
-    The focus is found by sweeping the piezo Z.  Where it is out of reach, the Focus
-    Z stage is moved by a quarter of the piezo range and everything is measured
-    again: the position of that stage is never relied upon.
+    The focus is looked for near where it is expected: where the piezo is, or where
+    the positions measured so far put it.  Only if it is not found there is the whole
+    piezo range swept, coarsely, and then the maximum finely.
+
+    Where the focus is out of reach, the Focus Z stage is moved by a quarter of the
+    piezo range and everything is measured again: the position of that stage is never
+    relied upon.  If the tilt is in reach but close to an end of the piezo range,
+    Focus Z is moved to put it in the middle, and the focus is found again.  Only the
+    piezo corrects the tilt during a map.
 
     Parameters
     ----------
@@ -237,7 +316,8 @@ class TiltCheck:
     focus_sign : int
         1 if the Focus Z stage moves the same way as the piezo, else -1.
     progress : Callable[[int, int], None]
-        Called with the number of measured spectra and their expected total.
+        Called with the number of measured spectra and about how many there will be,
+        after every `PROGRESS_EVERY` spectra and at the end.
     canceled : Callable[[], bool]
         Whether to stop.
     """
@@ -268,10 +348,10 @@ class TiltCheck:
                 f"The focus sweep step must be smaller: {sweep_step_um:g} µm gives "
                 f"only {steps + 1} positions over the piezo Z range"
             )
-        self._sweep = [
-            min(self._low + index * sweep_step_um, self._high)
-            for index in range(steps + 1)
-        ]
+        self._step = sweep_step_um
+        self._coarse = coarse_step(self._high - self._low, sweep_step_um)
+        self._hwhm: float | None = None
+        self._piezo_at: float | None = None
         self._focus_sign = focus_sign
         self._progress = progress
         self._canceled = canceled
@@ -285,15 +365,18 @@ class TiltCheck:
         sample XY stage is left to the caller.
         """
         piezo_start = self._stages.get_piezo_z()
+        self._piezo_at = piezo_start
         focus_start = self._stages.get_focus_z()
         self._focus_target = focus_start
+        self._done = 0
         try:
-            result = self._run(focus_start)
-            self._stages.move_piezo_z(result.plane.z(*self._center))
+            result = self._run(piezo_start, focus_start)
+            self._move_piezo(result.plane.z(*self._center))
         except BaseException as exc:
             if problem := self._restore(piezo_start, focus_start):
                 raise RuntimeError(f"{exc} ({problem})") from exc
             raise
+        self._report(final=True)
         return result
 
     def refocus(self, result: TiltResult) -> TiltResult:
@@ -303,21 +386,26 @@ class TiltCheck:
         to where it was.
         """
         start = self._stages.get_piezo_z()
+        self._piezo_at = start
+        self._hwhm = result.focus_hwhm_um
         self._done = 0
-        self._total = len(self._sweep) + 2
+        self._expect(1)
+        expected = result.plane.z(*self._center)
         try:
-            peak = self._check_point(self._center)
+            peak = self._check_point(self._center, expected=expected)
             if peak.edge:
                 raise NoFocusError("The focus is out of reach of the piezo Z")
-            self._stages.move_piezo_z(peak.z_um)
+            self._move_piezo(peak.z_um)
         except BaseException:
-            self._stages.move_piezo_z(start)
+            self._move_piezo(start)
             raise
-        shift = peak.z_um - result.plane.z(*self._center)
+        self._report(final=True)
+        shift = peak.z_um - expected
         return replace(
             result,
             plane=replace(result.plane, z0_um=result.plane.z0_um + shift),
             refocused_um=(result.refocused_um or 0.0) + shift,
+            focus_hwhm_um=self._hwhm,
         )
 
     def _restore(self, piezo_start: float, focus_start: float) -> str:
@@ -331,20 +419,22 @@ class TiltCheck:
                 logger.exception("Could not move Focus Z back")
                 problems.append(f"Focus Z could not be moved back: {exc}")
         try:
-            self._stages.move_piezo_z(piezo_start)
+            self._move_piezo(piezo_start)
         except Exception as exc:
             logger.exception("Could not move Piezo Z back")
             problems.append(f"Piezo Z could not be moved back: {exc}")
         return "; ".join(problems)
 
-    def _run(self, focus_start: float) -> TiltResult:
+    def _run(self, piezo_start: float, focus_start: float) -> TiltResult:
         span = self._high - self._low
         points = self._points
         direction = 0  # of the last Focus Z move, in terms of piezo Z
         moves = 0
         before: FocusPeak | None = None  # at points[0], before that move
+        # The user has probably focused there.
+        expected = piezo_start
         while True:
-            peaks = self._check_all(points, before, direction)
+            peaks = self._check_all(points, before, direction, expected)
             out_of_reach = peaks[-1].edge
             if not out_of_reach:
                 measured = tuple(
@@ -354,8 +444,11 @@ class TiltCheck:
                 plane, error = fit_plane(measured)
                 height, out_of_reach = self._check_reach(plane)
                 if not out_of_reach:
-                    again = self._check_point(points[0], confirm=False)
-                    return TiltResult(
+                    self._expect(1)
+                    again = self._check_point(
+                        points[0], confirm=False, expected=peaks[0].z_um
+                    )
+                    result = TiltResult(
                         plane=plane,
                         points=measured,
                         fit_error_um=error,
@@ -365,7 +458,9 @@ class TiltCheck:
                         focus_z_um=self._stages.get_focus_z(),
                         focus_z_moved_um=self._focus_target - focus_start,
                         center_um=self._center,
+                        focus_hwhm_um=self._hwhm,
                     )
+                    return self._centered(result, focus_start)
             if direction and out_of_reach != direction:
                 raise ValueError(
                     "The sample is tilted too much for the piezo Z range of "
@@ -385,17 +480,27 @@ class TiltCheck:
             moves += 1
             self._focus_target += direction * self._focus_sign * span / 4
             self._stages.move_focus_z(self._focus_target)
+            expected = before.z_um - direction * span / 4
 
     def _check_all(
-        self, points: Sequence[Point], before: FocusPeak | None, direction: int
+        self,
+        points: Sequence[Point],
+        before: FocusPeak | None,
+        direction: int,
+        expected: float,
     ) -> list[FocusPeak]:
-        """Find the focus at each point, up to the first one that is out of reach."""
-        self._done = 0
-        # one sweep per point and one for the drift, and 2 spectra to confirm each
-        self._total = (len(points) + 1) * len(self._sweep) + 2 * len(points)
+        """Find the focus at each point, up to the first one that is out of reach.
+
+        `expected` is where the focus is expected at the first point.
+        """
         peaks: list[FocusPeak] = []
-        for point in points:
-            peak = self._check_point(point, before)
+        measured: list[tuple[float, float, float]] = []
+        for index, point in enumerate(points):
+            # the points left, and the drift
+            self._expect(len(points) - index + 1)
+            if measured:
+                expected = self._predict(point, measured)
+            peak = self._check_point(point, before, expected=expected)
             if before is not None:
                 distance = (self._high - self._low) / 4
                 self._check_direction(before, peak, direction, distance)
@@ -403,7 +508,18 @@ class TiltCheck:
             peaks.append(peak)
             if peak.edge:
                 break
+            measured.append((*point, peak.z_um))
         return peaks
+
+    @staticmethod
+    def _predict(point: Point, measured: Sequence[tuple[float, float, float]]) -> float:
+        """Return where the focus is expected at a point, from those measured."""
+        if len(measured) >= 3:
+            with suppress(ValueError):  # on a line
+                return fit_plane(measured)[0].z(*point)
+        x, y = point
+        nearest = min(measured, key=lambda m: (m[0] - x) ** 2 + (m[1] - y) ** 2)
+        return nearest[2]
 
     def _check_reach(self, plane: TiltPlane) -> tuple[float, int]:
         """Return the height difference over the map and where it is out of reach.
@@ -422,10 +538,79 @@ class TiltCheck:
             return height, 1
         return height, -1 if min(heights) < self._low else 0
 
+    def _centered(self, result: TiltResult, focus_start: float) -> TiltResult:
+        """Move Focus Z to put the tilt in the middle of the piezo range, if needed.
+
+        That is done if the tilt comes close to an end of the piezo range, to leave
+        room for drift.  The plane is shifted to the focus found at the center after
+        the move.  If moving Focus Z does not work, it goes back where it was and the
+        plane is shifted to the focus found there again.
+        """
+        low, high = self._low, self._high
+        span = high - low
+        heights = [result.plane.z(x, y) for x, y in self._corners]
+        lowest, highest = min(heights), max(heights)
+        shift = (low + high) / 2 - (lowest + highest) / 2
+        if (
+            min(lowest - low, high - highest) >= _CENTER_MARGIN * span
+            or abs(shift) < _CENTER_GAIN * span
+        ):
+            return result
+        at_center = result.plane.z(*self._center)
+        previous = self._focus_target
+        problem = ""
+        try:
+            self._expect(1)
+            self._focus_target = previous - shift * self._focus_sign
+            self._stages.move_focus_z(self._focus_target)
+            peak = self._check_point(self._center, expected=at_center + shift)
+        except TiltCheckCanceled:
+            raise
+        except Exception as exc:
+            logger.warning("Could not center the tilt in the piezo range: %s", exc)
+            problem = str(exc)
+        else:
+            moved = peak.z_um - at_center
+            if not peak.edge and moved * shift > 0 and abs(moved) >= abs(shift) / 2:
+                return replace(
+                    result,
+                    plane=replace(result.plane, z0_um=result.plane.z0_um + moved),
+                    focus_z_um=self._stages.get_focus_z(),
+                    focus_z_moved_um=self._focus_target - focus_start,
+                    focus_hwhm_um=self._hwhm,
+                    centered_um=moved,
+                )
+            problem = (
+                f"moving Focus Z by {self._focus_target - previous:+.2f} µm moved "
+                f"the focus by {moved:+.2f} µm instead of {shift:+.2f} µm"
+            )
+        # back to where the tilt was measured
+        self._focus_target = previous
+        self._stages.move_focus_z(previous)
+        self._expect(1)
+        peak = self._check_point(self._center, expected=at_center)
+        if peak.edge:
+            raise NoFocusError(
+                "The focus is out of reach of the piezo Z after moving Focus Z back"
+            )
+        moved = peak.z_um - at_center
+        return replace(
+            result,
+            plane=replace(result.plane, z0_um=result.plane.z0_um + moved),
+            focus_z_um=self._stages.get_focus_z(),
+            focus_hwhm_um=self._hwhm,
+            not_centered=problem,
+        )
+
     def _check_point(
-        self, point: Point, before: FocusPeak | None = None, *, confirm: bool = True
+        self,
+        point: Point,
+        before: FocusPeak | None = None,
+        *,
+        confirm: bool = True,
+        expected: float | None = None,
     ) -> FocusPeak:
-        """Find the focus at a position.
+        """Find the focus at a position, best near `expected`.
 
         `before` is the focus there before Focus Z was moved, if it just was.
         """
@@ -435,31 +620,143 @@ class TiltCheck:
         where = f"at X {point[0]:.2f}, Y {point[1]:.2f} µm"
         # A single outlier (e.g. a cosmic ray) is no reason to give up.
         for _ in range(2):
-            counts = [self._measure(z) for z in self._sweep]
             try:
-                peak = best_focus(self._sweep, counts)
+                z, counts, peak = self._find_focus(expected)
             except NoFocusError as exc:
                 if before is not None:
                     raise _wrong_direction() from exc
                 raise NoFocusError(f"{exc} ({where})") from exc
-            if not confirm or self._is_reproducible(counts):
+            if not confirm or self._is_reproducible(z, counts):
                 return peak
+            expected = peak.z_um
         raise ValueError(
             f"The PL signal changes by itself ({where}), so the focus can't be "
             "found. Is the excitation stable?"
         )
 
+    def _find_focus(self, expected: float | None) -> _Sweep:
+        """Look for the focus near `expected`, or else over the whole piezo range."""
+        if expected is not None:
+            found = self._search_window(expected, self._half_window())
+            if found is not None:
+                return found
+        return self._search_range()
+
+    def _half_window(self) -> float:
+        """Return the half width of a window in which to look for the focus."""
+        return max(WINDOW_STEPS * self._step, _WINDOW_WIDTHS * (self._hwhm or 0.0))
+
+    def _window_step(self, width: float) -> float:
+        """Return the step of a sweep over a window of `width`."""
+        step = max(self._step, (self._hwhm or 0.0) / _WINDOW_POINTS_PER_WIDTH)
+        return min(step, MAX_STEP_UP_UM, width / (MIN_SWEEP_POINTS - 1))
+
+    def _search_window(
+        self, center: float, half: float, *, require_contrast: bool = True
+    ) -> _Sweep | None:
+        """Find the focus in a window around `center`. None if it is not there.
+
+        If the maximum is at an end of the window, the window is moved on in that
+        direction a few times.  A maximum at an end of the piezo range is returned:
+        the focus is out of reach then.
+        """
+        low, high = self._low, self._high
+        width = min(2 * half, high - low)
+        start = min(max(center - half, low), high - width)
+        z = _positions(start, start + width, self._window_step(width))
+        spacing = float(z[1] - z[0])
+        count = z.size - 1
+        counts = self._sweep(z)
+        for slide in range(_MAX_SLIDES + 1):
+            try:
+                peak = best_focus(z, counts, require_contrast=require_contrast)
+            except NoFocusError:
+                return None
+            if (
+                peak.edge == 0
+                or (peak.edge < 0 and z[0] <= low + 1e-9)
+                or (peak.edge > 0 and z[-1] >= high - 1e-9)
+            ):
+                if peak.edge == 0:
+                    self._hwhm = half_width(z, counts)
+                return z, counts, peak
+            if slide == _MAX_SLIDES:
+                break
+            if peak.edge > 0:
+                more = z[-1] + spacing * np.arange(1, count + 1)
+                if more[-1] > high - 1e-9:  # up to the end of the range
+                    more = np.append(more[more < high - 1e-9], high)
+                z = np.concatenate([z, more])
+                counts = np.concatenate([counts, self._sweep(more)])
+            else:
+                more = z[0] - spacing * np.arange(count, 0, -1)
+                if more[0] < low + 1e-9:
+                    more = np.insert(more[more > low + 1e-9], 0, low)
+                # up, as all sweeps
+                z = np.concatenate([more, z])
+                counts = np.concatenate([self._sweep(more), counts])
+        return None
+
+    def _search_range(self) -> _Sweep:
+        """Find the focus over the whole piezo range: coarsely, then finely."""
+        z = _positions(self._low, self._high, self._coarse)
+        counts = self._sweep(z)
+        peak = best_focus(z, counts)
+        if peak.edge:
+            return z, counts, peak
+        # The coarse sweep showed a clear maximum: no need to see it again.
+        half = max(
+            2 * self._coarse,
+            WINDOW_STEPS * self._step,
+            half_width(z, counts) + self._coarse,
+        )
+        found = self._search_window(peak.z_um, half, require_contrast=False)
+        return found or (z, counts, peak)
+
+    def _sweep(self, z: np.ndarray) -> np.ndarray:
+        """Return the signal at each position, measured in that order."""
+        return np.array([self._measure(float(position)) for position in z])
+
     def _measure(self, z: float) -> float:
         """Return the signal at a piezo position."""
         if self._canceled():
             raise TiltCheckCanceled
-        self._stages.move_piezo_z(z)
+        self._move_piezo(z)
         counts = self._stages.measure()
         self._done += 1
-        self._progress(min(self._done, self._total), self._total)
+        self._report()
         return counts
 
-    def _is_reproducible(self, counts: list[float]) -> bool:
+    def _move_piezo(self, z: float) -> None:
+        """Move the piezo, up in steps of at most `MAX_STEP_UP_UM`."""
+        here = self._piezo_at
+        while here is not None and z - here > MAX_STEP_UP_UM + 1e-9:
+            here += MAX_STEP_UP_UM
+            self._stages.move_piezo_z(here)
+            self._piezo_at = here
+        self._stages.move_piezo_z(z)
+        self._piezo_at = z
+
+    def _search_size(self) -> int:
+        """Return about how many spectra it takes to find the focus near its place."""
+        width = min(2 * self._half_window(), self._high - self._low)
+        positions = math.ceil(width / self._window_step(width) - 1e-9) + 1
+        return positions + 2  # to confirm it
+
+    def _expect(self, searches: int) -> None:
+        """Say that the focus is to be found `searches` times more."""
+        self._total = self._done + searches * self._search_size()
+
+    def _report(self, *, final: bool = False) -> None:
+        """Report the progress every `PROGRESS_EVERY` spectra, and at the end."""
+        if final:
+            self._total = self._done
+        elif self._done % PROGRESS_EVERY:
+            return
+        total = max(self._total, self._done)
+        self._progress(self._done, total)
+
+    def _is_reproducible(self, z: np.ndarray, counts: np.ndarray) -> bool:
         """Return whether the signal of a sweep depends on the focus, not on time.
 
         Otherwise a signal that drifts looks as if the focus was out of reach, and
@@ -469,10 +766,10 @@ class TiltCheck:
         """
         low, high = int(np.argmin(counts)), int(np.argmax(counts))
         again = {
-            index: self._measure(self._sweep[index])
+            index: self._measure(float(z[index]))
             for index in sorted((low, high), reverse=True)
         }
-        return again[high] - again[low] >= 0.5 * (counts[high] - counts[low])
+        return bool(again[high] - again[low] >= 0.5 * (counts[high] - counts[low]))
 
     @staticmethod
     def _check_direction(

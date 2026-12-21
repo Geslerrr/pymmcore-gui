@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -1630,9 +1631,10 @@ def test_tilt_check_worker(tmp_path: Path) -> None:
     assert result.plane.slope_x == pytest.approx(0.5, abs=0.01)
     assert result.plane.slope_y == pytest.approx(-0.2, abs=0.01)
     assert result.center_um == (3.0, 4.0)
-    # the sample was too high for the piezo
-    assert core.z["Focus"] == result.focus_z_um == 25
-    assert core.z["PiezoZ"] == pytest.approx(110 + 1.5 - 0.8 - 25, abs=0.2)
+    # the sample was too high for the piezo, and then close to the end of its range
+    assert core.z["Focus"] == result.focus_z_um == pytest.approx(60.7, abs=0.2)
+    assert result.centered_um == pytest.approx(-35.7, abs=0.2)
+    assert core.z["PiezoZ"] == pytest.approx(50, abs=0.2)
     assert core.xy["Sample"] == (3.0, 4.0)
     assert {device for device, *_ in core.moves} == {"Sample"}
 
@@ -1840,6 +1842,96 @@ def test_pl_mapping_widget_checks_the_tilt_before_a_map(
     mmcore.setXYPosition("XY", 10, 10)
     mmcore.waitForDevice("XY")
     assert needs_check()
+
+
+def test_pl_mapping_widget_asks_before_using_an_old_tilt_check(
+    tilt_widget: PLMappingWidget, mmcore: CMMCorePlus, monkeypatch
+) -> None:
+    widget = tilt_widget
+    started: list[str] = []
+
+    def start(_worker: Any, _config: PLMapConfig, task: str) -> None:
+        started.append(task)
+        widget._task = task
+
+    monkeypatch.setattr(widget, "_start_worker", start)
+    answers: list[bool | None] = []
+    asked: list[float] = []
+
+    def confirm(age_s: float) -> bool | None:
+        asked.append(age_s)
+        return answers.pop(0)
+
+    monkeypatch.setattr(widget, "_confirm_tilt_reuse", confirm)
+    x, y = mmcore.getXYPosition("XY")
+    tilt = _tilt(center_um=(x, y), focus_z_um=mmcore.getPosition("Z"))
+
+    def run(answer: bool | None = None) -> list[str]:
+        """Start a map, with an answer if asked. Return what was started."""
+        answers[:] = [answer]
+        started.clear()
+        widget.start_mapping()
+        if started == ["Tilt check"]:
+            widget._on_tilt_checked(tilt)
+            widget._on_finished("complete")
+        if started:
+            widget._on_finished("complete")
+        return list(started)
+
+    def age(seconds: float) -> None:
+        assert widget._tilt is not None
+        key, result, _ = widget._tilt
+        widget._tilt = (key, result, time.monotonic() - seconds)
+
+    widget.tilt_group.enabled.setChecked(True)
+    assert run() == ["Tilt check", "Mapping"]
+    assert "(checked 1 s ago)" in widget.tilt_group.result.text()
+    # used again without asking while it is recent
+    age(_pl_mapping.TILT_REUSE_S - 10)
+    assert run() == ["Mapping"]
+    assert not asked
+
+    age(400)
+    widget._update_time()
+    assert "(checked 7 min ago)" in widget.tilt_group.result.text()
+    assert run(True) == ["Mapping"]  # "Use it"
+    assert asked == [pytest.approx(400, abs=5)]
+    age(400)
+    assert run(None) == []  # "Cancel"
+    assert widget.status.text() == "Nothing was started"
+    age(400)
+    assert run(False) == ["Tilt check", "Mapping"]  # "Check again"
+    assert len(asked) == 3
+
+
+def test_pl_mapping_widget_shows_what_runs_and_how_long(
+    tilt_widget: PLMappingWidget, mmcore: CMMCorePlus, monkeypatch
+) -> None:
+    """The text above the progress bar says what runs, and splits up the time."""
+    widget = tilt_widget
+    for worker in (_PLTiltCheckWorker, _PLMapWorker):
+        monkeypatch.setattr(worker, "start", lambda self: None)
+    monkeypatch.setattr(widget, "_tilt_check_seconds", lambda _config: 120.0)
+    widget.tilt_group.enabled.setChecked(True)
+    widget.start_mapping()
+    text = widget.time_label.text()
+    assert text.startswith("Checking tilt: "), text
+    assert "left (2 min for tilt check + " in text
+    assert " for measurement), ends about " in text
+
+    x, y = mmcore.getXYPosition("XY")
+    widget._on_tilt_checked(_tilt(center_um=(x, y), focus_z_um=mmcore.getPosition("Z")))
+    widget._on_finished("complete")
+    assert isinstance(widget._worker, _PLMapWorker)
+    text = widget.time_label.text()
+    assert text.startswith("Measuring: "), text
+    assert "tilt check" not in text
+    widget._on_finished("complete")
+
+    # a tilt check on its own
+    widget.check_tilt()
+    text = widget.time_label.text()
+    assert text.startswith("Checking tilt: 2 min left, ends about "), text
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])
