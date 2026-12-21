@@ -684,15 +684,15 @@ def test_queue_refocuses_before_every_map(scope: Microscope, tmp_path: Path) -> 
     path = tmp_path / "drift.h5"
     go_to_100x(scope)
     setup = make_setup(scope, make_config(path), [1, 2, 4, 8])
-    scope.focus_drift = 0.01  # more than 3 µm in total
+    scope.focus_drift = 0.01  # more than 2 µm in total
     scope.spectra = 0
     run = Run(scope, [setup], retract_um=None)
     assert run.results() == ["complete"] * 4
-    assert scope.spectra > 300
+    assert scope.spectra > 200
     maps = read_maps(path)
     assert all(0.4 < m["level"] < 0.8 for m in maps)
     shifts = [m["metadata"]["tilt_correction"]["refocused_um"] for m in maps]
-    assert shifts == sorted(shifts) and shifts[-1] > 2
+    assert shifts == sorted(shifts) and shifts[-1] > 1
 
     # without refocusing, the signal gets lost
     scope = Microscope()

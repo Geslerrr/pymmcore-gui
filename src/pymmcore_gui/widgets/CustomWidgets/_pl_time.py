@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from pymmcore_gui.widgets.CustomWidgets._pl_tilt import WINDOW_STEPS, coarse_step
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
@@ -31,8 +33,26 @@ def axis_count(size_um: float, step_um: float) -> int:
 
 
 def focus_count(z_range_um: tuple[float, float], step_um: float) -> int:
-    """Return the number of spectra to find the focus, two of them to confirm it."""
-    return axis_count(z_range_um[1] - z_range_um[0], step_um) + 2
+    """Return about how many spectra it takes to find the focus near where it is.
+
+    Two of them confirm it (see `TiltCheck`).
+    """
+    span = z_range_um[1] - z_range_um[0]
+    window = min(2 * WINDOW_STEPS * step_um, span)
+    return axis_count(window, step_um) + 2
+
+
+def tilt_check_count(
+    z_range_um: tuple[float, float], step_um: float, points: int
+) -> int:
+    """Return about how many spectra a tilt check at `points` positions takes.
+
+    At the first one the whole piezo range may have to be swept, at the others the
+    focus is near where it is expected.  The first one is measured again at the end.
+    """
+    span = z_range_um[1] - z_range_um[0]
+    whole = axis_count(span, coarse_step(span, step_um))
+    return whole + points * focus_count(z_range_um, step_um) + 2
 
 
 class Timing:

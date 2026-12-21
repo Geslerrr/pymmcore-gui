@@ -109,6 +109,7 @@ from pymmcore_gui.widgets.CustomWidgets._pl_time import (
     focus_count,
     format_duration,
     format_end,
+    tilt_check_count,
 )
 
 if TYPE_CHECKING:
@@ -1789,6 +1790,8 @@ class _PLQueueWorker(QThread):
 # How often the time that is left, or the time at which a map would end, is updated.
 _CLOCK_RUNNING_MS = 1000
 _CLOCK_IDLE_MS = 30_000
+TILT_REUSE_S = 300
+"""A tilt check is used again without asking for this long."""
 
 PARAMETERS_FORMAT = "pymmcore-gui/pl-map-parameters"
 PARAMETERS_VERSION = 1
@@ -2276,8 +2279,9 @@ class PLMappingWidget(QWidget):
         super().__init__(parent)
         self._mmc = mmcore or CMMCorePlus.instance()
         self._worker: _Worker | None = None
-        # Last tilt check and what it was made for (see `_tilt_key`).
-        self._tilt: tuple[tuple[object, ...], TiltResult] | None = None
+        # Last tilt check, what it was made for (see `_tilt_key`) and when
+        # (`time.monotonic`).
+        self._tilt: tuple[tuple[object, ...], TiltResult, float] | None = None
         self._tilt_key_pending: tuple[object, ...] = ()
         # Light with which integration times were found, and the conditions then.
         self._light: tuple[_Conditions, LightState] | None = None
@@ -2292,6 +2296,8 @@ class PLMappingWidget(QWidget):
         self._part: Task | None = None
         self._single: tuple[MapSize, float] | None = None
         self._left: TimeLeft | None = None
+        # How long the measurement takes that is to follow the next tilt check.
+        self._following_s: float | None = None
         self._timing = Timing(Settings.instance().pl_map_timing)
         self._watched_window: QWidget | None = None
         self._restoring = True  # until the widget is complete
@@ -2783,7 +2789,7 @@ class PLMappingWidget(QWidget):
 
     def start_mapping(self) -> None:
         """Record a map with the current settings, or one per power of the sweep."""
-        self._attempt(lambda: self._prepare(self._start_map))
+        self._attempt(lambda: self._prepare(self._start_map, measuring=True))
 
     def _start_map(self, config: PLMapConfig, steps: tuple[PowerStep, ...]) -> None:
         if steps:
@@ -2830,35 +2836,88 @@ class PLMappingWidget(QWidget):
     # -------------------- what has to be known before a map --------------------
 
     def _prepare(
-        self, then: Callable[[PLMapConfig, tuple[PowerStep, ...]], None]
+        self,
+        then: Callable[[PLMapConfig, tuple[PowerStep, ...]], None],
+        *,
+        measuring: bool = False,
     ) -> None:
         """Call `then` with the settings, and with every map of the power sweep.
 
         The tilt is checked and the integration times are found before that, unless
-        they are known.  Without a power sweep, there are no steps.
+        they are known.  Without a power sweep, there are no steps.  `measuring` says
+        whether `then` records the maps, for the time that is shown.
         """
         config = self._configuration()
         if self.sweep_group.enabled.isChecked():
             powers = self.sweep_group.power_list()
             _check_powers(self._mmc, config.excitation_device, powers)
-        self._with_tilt(config, lambda config: self._with_times(config, then))
+        measure_s: float | None = None
+        if measuring:
+            with suppress(ValueError, RuntimeError):
+                measure_s = self._estimate(config)[1]
+        self._with_tilt(
+            config, lambda config: self._with_times(config, then), measure_s
+        )
 
     def _with_tilt(
-        self, config: PLMapConfig, then: Callable[[PLMapConfig], None]
+        self,
+        config: PLMapConfig,
+        then: Callable[[PLMapConfig], None],
+        measure_s: float | None = None,
     ) -> None:
-        """Call `then` with the tilt in the settings, if it has to be corrected."""
+        """Call `then` with the tilt in the settings, if it has to be corrected.
+
+        A tilt check that is valid is used again if it is recent, else the user is
+        asked whether to check again.  `measure_s` is how long what follows takes, if
+        it is a measurement.
+        """
         if not self._uses_tilt():
             then(config)
-        elif (tilt := self._valid_tilt(config)) is not None:
-            then(replace(config, tilt=tilt))
-        else:
-            self._start_tilt_check(config)
+            return
+        if (tilt := self._valid_tilt(config)) is not None:
+            age = self._tilt_age()
+            use = True if age < TILT_REUSE_S else self._confirm_tilt_reuse(age)
+            if use is None:
+                self.status.setText("Nothing was started")
+                return
+            if use:
+                then(replace(config, tilt=tilt))
+                return
+        self._start_tilt_check(config, measure_s)
 
-            def go_on() -> None:
-                assert self._tilt is not None
-                then(replace(config, tilt=self._tilt[1]))
+        def go_on() -> None:
+            assert self._tilt is not None
+            then(replace(config, tilt=self._tilt[1]))
 
-            self._next = go_on
+        self._next = go_on
+
+    def _tilt_age(self) -> float:
+        """Return how many seconds ago the tilt was checked (infinite if never)."""
+        if self._tilt is None:
+            return math.inf
+        return time.monotonic() - self._tilt[2]
+
+    def _confirm_tilt_reuse(self, age_s: float) -> bool | None:
+        """Ask whether to use an older tilt check again.
+
+        Return True to use it, False to check the tilt again and None to cancel.
+        """
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Check the tilt again?")
+        box.setText(
+            f"The tilt was checked {format_duration(age_s)} ago. The sample may have "
+            "drifted since. Check the tilt again first?"
+        )
+        again = box.addButton("Check again", QMessageBox.ButtonRole.AcceptRole)
+        use = box.addButton("Use it", QMessageBox.ButtonRole.RejectRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(again)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == again:
+            return False
+        return True if clicked == use else None
 
     def _with_times(
         self,
@@ -3140,35 +3199,58 @@ class PLMappingWidget(QWidget):
         """Return about how long it takes to check the tilt."""
         pattern = Settings.instance().pl_map_tilt_pattern
         points = len(check_points(np.arange(2), np.arange(2), pattern))
-        # once at every point, and at the first one again
-        spectra = (points + 1) * self._focus_points(config)
+        low, high, _ = piezo_z_range(
+            self._mmc, config.piezo_z_stage, self._z_range_fallback()
+        )
+        step = self.tilt_group.sweep_step.value()
+        spectra = tilt_check_count((low, high), step, points)
         scan = self._timing.scan_s(str(self._mmc.getCameraDevice()), config.exposure_ms)
         return spectra * (PIEZO_MOVE_S + config.integrated_scans * scan)
 
-    def _estimate(self, config: PLMapConfig) -> tuple[float, dict[float, PowerStep]]:
-        """Return how long everything takes, and the integration times in use.
+    def _tilt_needed(self, config: PLMapConfig) -> bool:
+        """Return whether the tilt is (probably) checked before a map."""
+        if not self._uses_tilt():
+            return False
+        if self._tilt is None or self._tilt[0] != self._tilt_key(config):
+            return True
+        # "Check again" is what the user is offered first
+        return self._tilt_age() >= TILT_REUSE_S
 
-        The longest integration time is assumed for powers without one.
+    def _estimate(
+        self, config: PLMapConfig
+    ) -> tuple[float, float, dict[float, PowerStep]]:
+        """Return how long the tilt check and the maps take, and the integration times.
+
+        The tilt check takes 0 s if it is not needed.  The longest integration time
+        is assumed for powers without one.
         """
         size, timing, group = self._map_size(config), self._timing, self.sweep_group
-        seconds = 0.0
-        if self._uses_tilt() and (
-            self._tilt is None or self._tilt[0] != self._tilt_key(config)
-        ):
-            seconds = self._tilt_check_seconds(config)
+        tilt_s = self._tilt_check_seconds(config) if self._tilt_needed(config) else 0.0
         if not group.enabled.isChecked():
-            return seconds + size.map_s(timing, config.exposure_ms), {}
+            return tilt_s, size.map_s(timing, config.exposure_ms), {}
         known = group.known(self._conditions(config))
+        seconds = 0.0
         for power in group.power_list():
             step = known.get(power) or PowerStep(power, group.longest.value())
             parts = step_seconds(size, timing, step, group.wait.value())
             seconds += sum(parts.values())
-        return seconds, known
+        return tilt_s, seconds, known
+
+    @staticmethod
+    def _split_times(tilt_s: float, measure_s: float) -> str:
+        """Return how a total duration splits up, if there is a tilt check."""
+        if not tilt_s:
+            return ""
+        return (
+            f" ({format_duration(tilt_s)} for tilt check + "
+            f"{format_duration(measure_s)} for measurement)"
+        )
 
     def _update_time(self, *_: object) -> None:
         """Show how long it takes: what is running, or else the current settings."""
         if self._restoring:
             return
+        self._show_tilt()
         if self._acquiring:
             self.time_label.setText(self._describe_time_left())
             return
@@ -3177,18 +3259,17 @@ class PLMappingWidget(QWidget):
         # there is no estimate as long as a setting is missing
         with suppress(ValueError, RuntimeError):
             config = self._configuration(light=False, save=False)
-            seconds, known = self._estimate(config)
+            tilt_s, measure_s, known = self._estimate(config)
+            seconds = tilt_s + measure_s
+            duration = format_duration(seconds) + self._split_times(tilt_s, measure_s)
             group = self.sweep_group
             if group.enabled.isChecked() and set(group.power_list()) - known.keys():
                 text = (
-                    f"Estimated time: at most {format_duration(seconds)}, as the "
-                    "integration times are not known yet"
+                    f"Estimated time: at most {duration}, as the integration times "
+                    "are not known yet"
                 )
             else:
-                text = (
-                    f"Estimated time: {format_duration(seconds)}, ends about "
-                    f"{format_end(seconds)}"
-                )
+                text = f"Estimated time: {duration}, ends about {format_end(seconds)}"
         self.time_label.setText(text)
         self.sweep_group.show_times(known)
         self.queue_group.update_total()
@@ -3210,27 +3291,54 @@ class PLMappingWidget(QWidget):
             return TimeLeft(self._part_seconds(self._results, worker))
         if config is None or isinstance(worker, _PLExposureWorker):
             return None
+        durations: list[float]
         if isinstance(worker, _PLTiltCheckWorker):
-            seconds = self._tilt_check_seconds(config)
+            # and the measurement that follows, if one does
+            following = self._following_s
+            durations = [self._tilt_check_seconds(config)]
+            durations += [] if following is None else [max(following, 1.0)]
         else:
             size = self._map_size(config)
             estimate = (
                 size.map_s if isinstance(worker, _PLMapWorker) else size.background_s
             )
-            seconds = estimate(self._timing, config.exposure_ms)
-        left = TimeLeft([seconds])
+            durations = [estimate(self._timing, config.exposure_ms)]
+        left = TimeLeft(durations)
         left.start(0)
         return left
 
+    def _activity(self) -> str:
+        """Return what is running, in a few words."""
+        worker, part = self._worker, self._part
+        if isinstance(worker, _PLTiltCheckWorker):
+            return "Checking tilt"
+        if isinstance(worker, _PLExposureWorker):
+            return "Finding integration times"
+        if isinstance(worker, _PLBackgroundWorker):
+            return "Measuring background"
+        if isinstance(worker, _PLQueueWorker) and part is not None:
+            if part.kind == "focus":
+                return "Refocusing"
+            if part.kind == "background":
+                return "Measuring background"
+        return "Measuring"
+
     def _describe_time_left(self) -> str:
-        """Return how long it takes until what is running is done."""
+        """Return what is running and how long it takes until it is done."""
         left, part, worker = self._left, self._part, self._worker
+        activity = self._activity()
         if left is None:
-            return ""
+            return activity
         total = left.total()
-        text = f"{format_duration(total)} left, ends about {format_end(total)}"
+        following = total - left.task()
+        split = ""
+        # (it is at least a second if there is one)
+        if isinstance(worker, _PLTiltCheckWorker) and following >= 0.5:
+            # a measurement follows the tilt check
+            split = self._split_times(left.task(), following)
+        text = f"{format_duration(total)} left{split}, ends about {format_end(total)}"
         if not isinstance(worker, _PLQueueWorker) or part is None:
-            return text
+            return f"{activity}: {text}"
         setup = self._results[part.setup].setup
         if part.kind == "setup":
             now = f"Going to {setup.name}"
@@ -3245,8 +3353,8 @@ class PLMappingWidget(QWidget):
                 name = f"{setup.objective[1]}, {name}"
             seconds = left.until(worker.tasks.index(replace(part, kind="map")))
             now = (
-                f"Map {maps.index((part.setup, part.step)) + 1} of {len(maps)} "
-                f"({name}), {format_duration(seconds)} left"
+                f"{activity}: Map {maps.index((part.setup, part.step)) + 1} of "
+                f"{len(maps)} ({name}), {format_duration(seconds)} left"
             )
         return f"{now}. {self._task}: {text}"
 
@@ -3291,7 +3399,10 @@ class PLMappingWidget(QWidget):
         self.tilt_group.check_button.setEnabled(False)  # until the stages are back
         self.status.setText("Stopping the tilt check and moving the stages back")
 
-    def _start_tilt_check(self, config: PLMapConfig) -> None:
+    def _start_tilt_check(
+        self, config: PLMapConfig, measure_s: float | None = None
+    ) -> None:
+        """Start a tilt check. `measure_s` is how long a measurement after it takes."""
         read_pl_stages(self._mmc).require("piezo_z", "focus_z")
         if config.piezo_z_stage == config.focus_z_stage:
             raise ValueError("Piezo Z and Focus Z must be different stages")
@@ -3307,7 +3418,11 @@ class PLMappingWidget(QWidget):
         self._tilt_key_pending = self._tilt_key(config)
         self.refresh_stages()
         self.tilt_group.result.setText("Checking…")
-        self._start_worker(worker, config, "Tilt check")
+        self._following_s = measure_s
+        try:
+            self._start_worker(worker, config, "Tilt check")
+        finally:
+            self._following_s = None
 
     @staticmethod
     def _tilt_key(config: PLMapConfig) -> tuple[object, ...]:
@@ -3335,8 +3450,16 @@ class PLMappingWidget(QWidget):
         return result
 
     def _on_tilt_checked(self, result: TiltResult) -> None:
-        self._tilt = (self._tilt_key_pending, result)
-        self.tilt_group.result.setText(result.describe())
+        self._tilt = (self._tilt_key_pending, result, time.monotonic())
+        self._show_tilt()
+
+    def _show_tilt(self) -> None:
+        """Show the last tilt check, and how long ago it was made."""
+        if self._tilt is None:
+            return
+        age = format_duration(self._tilt_age())
+        text = f"{self._tilt[1].describe()} (checked {age} ago)"
+        self.tilt_group.result.setText(text)
 
     # -------------------------------- workers --------------------------------
 

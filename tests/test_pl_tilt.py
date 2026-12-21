@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 
 from pymmcore_gui.widgets.CustomWidgets._pl_tilt import (
+    MAX_STEP_UP_UM,
+    PROGRESS_EVERY,
     NoFocusError,
     TiltCheck,
     TiltCheckCanceled,
@@ -167,8 +169,64 @@ def test_tilt_check(pattern: str) -> None:
 
 def test_tilt_check_reports_drift() -> None:
     scope = _Microscope(50.0, drift=0.002)
-    # 5 sweeps of 101 spectra (and 2 to confirm each) between the first and last one
-    assert scope.check().run().drift_um == pytest.approx(0.002 * 515, abs=0.05)
+    # spectra measured when the first point is visited, at the start and at the end
+    visits: list[int] = []
+    move = scope.move_xy
+
+    def move_xy(x: float, y: float) -> None:
+        if (x, y) == (-10.0, -10.0):
+            visits.append(scope.measured)
+        move(x, y)
+
+    scope.move_xy = move_xy  # type: ignore[method-assign]
+    drift = scope.check().run().drift_um
+    assert drift == pytest.approx(0.002 * (visits[-1] - visits[0]), abs=0.05)
+    assert drift > 0.1
+
+
+def test_tilt_check_needs_few_spectra() -> None:
+    """The focus is looked for near where it is expected, not over the whole range."""
+    scope = _Microscope(50.0, (0.5, -0.2))
+    scope.check().run()
+    # a sweep over the whole range at every point would take 6 * 103
+    assert scope.measured < 150
+
+
+@pytest.mark.parametrize("width", [1.0, 3.0, 10.0])
+def test_tilt_check_with_peaks_of_any_width(width: float) -> None:
+    scope = _Microscope(50.0, (0.5, -0.2), width=width)
+    result = scope.check().run()
+    assert result.plane.slope_x == pytest.approx(0.5, abs=0.01)
+    assert result.plane.slope_y == pytest.approx(-0.2, abs=0.01)
+    assert result.plane.z(0, 0) == pytest.approx(50, abs=0.1)
+    assert result.focus_hwhm_um is not None
+
+
+@pytest.mark.parametrize("noise", [0.0, 2.0])
+def test_tilt_check_finds_a_focus_far_from_the_piezo(noise: float) -> None:
+    """Without noise the window follows the signal, with it the range is swept."""
+    scope = _Microscope(70.0, (0.5, -0.2))
+    scope.piezo = 5.0
+    signal = scope.measure
+    rng = np.random.default_rng(1)
+    scope.measure = lambda: signal() + rng.normal(0, noise)  # type: ignore[method-assign]
+    result = scope.check().run()
+    assert result.plane.slope_x == pytest.approx(0.5, abs=0.02)
+    assert result.plane.slope_y == pytest.approx(-0.2, abs=0.02)
+    assert result.plane.z(0, 0) == pytest.approx(70, abs=0.2)
+    assert not scope.focus_moves
+    assert scope.measured < 300
+
+
+def test_tilt_check_reports_progress_every_few_spectra() -> None:
+    scope = _Microscope(50.0, (0.5, -0.2))
+    progress: list[tuple[int, int]] = []
+    scope.check(progress=lambda done, total: progress.append((done, total))).run()
+    *during, last = progress
+    assert all(done % PROGRESS_EVERY == 0 for done, _ in during)
+    assert all(done <= total for done, total in progress)
+    assert last == (scope.measured, scope.measured)
+    assert len(progress) < scope.measured / PROGRESS_EVERY + 2
 
 
 @pytest.mark.parametrize("focus_sign", [1, -1])
@@ -180,12 +238,51 @@ def test_tilt_check_moves_focus_z(
     result = scope.check(focus_sign=focus_sign).run()
 
     move = expected * focus_sign * 25
-    assert scope.focus_moves == [1000 + move]
-    assert result.focus_z_moved_um == move
-    assert result.focus_z_um == 1000 + move
+    # in reach after the first move, but close to the end of the range: then into
+    # its middle
+    centered = expected * focus_sign * 60
+    assert scope.focus_moves == [1000 + move, pytest.approx(1000 + centered, abs=0.2)]
+    assert result.focus_z_moved_um == pytest.approx(centered, abs=0.2)
+    assert result.focus_z_um == scope.focus_moves[-1]
     assert "Focus Z moved" in result.describe()
-    # measured again after the move
-    assert result.plane.z(0, 0) == pytest.approx(height - expected * 25, abs=0.2)
+    assert "centered in the piezo range" in result.describe()
+    # measured again after the moves
+    assert result.plane.z(0, 0) == pytest.approx(50, abs=0.2)
+    assert result.centered_um == pytest.approx(-expected * 35, abs=0.2)
+
+
+def test_tilt_check_centers_the_tilt_in_the_piezo_range() -> None:
+    scope = _Microscope(92.0, (0.1, 0))
+    result = scope.check().run()
+    assert scope.focus_moves == [pytest.approx(1042, abs=0.2)]
+    assert result.plane.z(0, 0) == pytest.approx(50, abs=0.2)
+    assert result.plane.slope_x == pytest.approx(0.1, abs=0.01)
+    assert scope.piezo == pytest.approx(50, abs=0.2)
+    assert not result.not_centered
+
+
+def test_tilt_check_keeps_the_tilt_if_centering_fails() -> None:
+    # Focus Z has no effect
+    scope = _Microscope(92.0, (0.1, 0), focus_sign=0)
+    result = scope.check().run()
+    assert scope.focus_moves == [pytest.approx(1042, abs=0.2), 1000]
+    assert result.plane.z(0, 0) == pytest.approx(92, abs=0.2)
+    assert result.focus_z_moved_um == 0
+    assert "instead of" in result.not_centered
+    assert "Not centered" in result.describe()
+
+    # the move is refused, for example by the stage guard
+    scope = _Microscope(92.0, (0.1, 0))
+
+    def move_focus(z: float) -> None:
+        if z != 1000:
+            raise RuntimeError("refused")
+        scope.move_focus(z)
+
+    result = scope.check(move_focus_z=move_focus).run()
+    assert result.not_centered == "refused"
+    assert result.plane.z(0, 0) == pytest.approx(92, abs=0.2)
+    assert scope.focus == 1000
 
 
 def test_tilt_check_moves_focus_z_if_the_map_needs_it() -> None:
@@ -315,7 +412,7 @@ def test_tilt_check_moves_the_piezo_up_in_small_steps() -> None:
 
     scope.move_piezo = move_piezo  # type: ignore[method-assign]
     scope.check().run()
-    assert largest == 1
+    assert 0 < largest <= MAX_STEP_UP_UM
 
 
 def test_tilt_check_cancel() -> None:
@@ -352,7 +449,8 @@ def test_refocus() -> None:
         scope.xy = (7.0, 7.0)
         before, scope.measured = result.plane, 0
         result = scope.check().refocus(result)
-        assert scope.measured == 101 + 2
+        # near where the focus was before
+        assert scope.measured < 30
         assert scope.xy == (0, 0)
         assert result.plane.z(0, 0) == pytest.approx(scope.height, abs=0.1)
         assert scope.piezo == result.plane.z(0, 0)
