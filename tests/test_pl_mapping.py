@@ -1062,7 +1062,8 @@ def test_pl_mapping_widget_piezo_mode(qtbot, mmcore) -> None:
     assert widget.current_mode() == "piezo_only"
     assert not widget.sample_group.isVisible()
     assert widget.piezo_group.isVisible()
-    assert not widget.tilt_group.isVisible()
+    # the tilt can be corrected over the piezo scan as well
+    assert widget.tilt_group.isVisible()
     # no sample stage is needed
     _set_stage(sample_xy=None)
     assert widget._configuration().mode == "piezo_only"
@@ -1586,6 +1587,36 @@ def _tilt_config(path: Path) -> PLMapConfig:
     )
 
 
+def test_tilt_check_worker_piezo_only(tmp_path: Path) -> None:
+    """Without a sample scan, the piezo XY moves to the leveling points."""
+    core = _TiltedCore()
+    core.xy["Sample"] = (3.0, 4.0)
+    core.xy["Piezo"] = (40.0, 40.0)
+    config = replace(
+        _tilt_config(tmp_path / "check.h5"),
+        mode="piezo_only",
+        piezo_area=ScanArea(20, 20, 10, "Center"),
+    )
+    worker, log = _tilt_worker(core, config)
+    worker.run()
+
+    assert log["statusChanged"] == ["complete"] and not log["failed"]
+    (result,) = log["checked"]
+    assert result.plane.slope_x == pytest.approx(0.5, abs=0.01)
+    assert result.plane.slope_y == pytest.approx(-0.2, abs=0.01)
+    # only the piezo moved, and it is back in the center
+    assert {device for device, *_ in core.moves} == {"Piezo"}
+    assert core.xy["Piezo"] == (40.0, 40.0)
+    assert core.xy["Sample"] == (3.0, 4.0)
+
+    # a map follows the tilt over the piezo scan
+    _PLMapWorker(core, replace(config, tilt=result)).run()  # type: ignore[arg-type]
+    with h5py.File(config.output_path, "r") as h5_file:
+        map_group = h5_file["entry/maps/map_0001"]
+        assert map_group.attrs["status"] == "complete"
+        assert map_group["data/spectra"][...].min() > 1499
+
+
 def test_tilt_check_worker(tmp_path: Path) -> None:
     core = _TiltedCore()
     core.xy["Sample"] = (3.0, 4.0)
@@ -1796,10 +1827,19 @@ def test_pl_mapping_widget_checks_the_tilt_before_a_map(
     assert widget.status.text() == "Piezo Z and Focus Z must be different stages"
     assert tasks() == []
 
-    # the tilt does not matter for the piezo alone
+    # piezo only: the tilt is checked as well, and again once the piezo XY moved
+    _set_stage(focus_z="Z")
     widget.mode.setCurrentIndex(widget.mode.findData("piezo_only"))
-    widget.start_mapping()
-    assert tasks() == ["Mapping"]
+    assert needs_check()
+    assert not needs_check()
+    mmcore.setXYPosition("Piezo", 3, 4)
+    mmcore.waitForDevice("Piezo")
+    assert needs_check()
+    assert not needs_check()
+    # ... and once the sample stage moved, with the sample on it
+    mmcore.setXYPosition("XY", 10, 10)
+    mmcore.waitForDevice("XY")
+    assert needs_check()
 
 
 @pytest.mark.parametrize("status", ["error", "canceled"])

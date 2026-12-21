@@ -805,11 +805,62 @@ class _PiezoFocus:
             logger.exception("Could not return stage %r", self._stage)
 
 
+class _TiltXY:
+    """Move to sample-plane positions of a map, to check the focus there.
+
+    The sample stage is used if the map moves it.  Otherwise (piezo only) the
+    sample stays put and the piezo XY stage moves it instead.
+    """
+
+    def __init__(self, mmc: CMMCorePlus, cfg: PLMapConfig, plan: _ScanPlan) -> None:
+        self._plan = plan
+        self._moves_sample = cfg.moves_sample
+        if cfg.moves_sample:
+            self.mover = StageMover(
+                mmc,
+                cfg.sample_stage,
+                take_up_um=cfg.sample_area.take_up_um,
+                approach=cfg.sample_area.approach,
+            )
+        else:
+            self.mover = StageMover(
+                mmc,
+                plan.inner_stage,
+                take_up_um=plan.inner_area.take_up_um,
+                approach=plan.inner_area.approach,
+                stepper=not cfg.uses_piezo,
+            )
+
+    def _inner(self, x: float, y: float) -> tuple[float, float]:
+        """Return the position of the inner stage that puts (x, y) in view."""
+        plan = self._plan
+        (sx, sy), (cx, cy) = plan.sample_center, plan.inner_center
+        return (cx + (x - sx) * plan.inner_scale, cy + (y - sy) * plan.inner_scale)
+
+    def move(self, x: float, y: float) -> None:
+        """Bring the sample-plane position (x, y) into view."""
+        self.mover.move(*((x, y) if self._moves_sample else self._inner(x, y)))
+
+    def go_back(self) -> None:
+        """Move the stage back to where it was when the map was planned."""
+        self.move(*self._plan.sample_center)
+
+    def points(self, pattern: str) -> list[tuple[float, float]]:
+        """Return the sample-plane positions at which to check the focus."""
+        plan = self._plan
+        if self._moves_sample:
+            return check_points(plan.sample_x, plan.sample_y, pattern)
+        (sx, sy), (cx, cy) = plan.sample_center, plan.inner_center
+        x = sx + (plan.inner_x - cx) / plan.inner_scale
+        y = sy + (plan.inner_y - cy) / plan.inner_scale
+        return check_points(x, y, pattern)
+
+
 def _tilt_check(
     mmc: CMMCorePlus,
     cfg: PLMapConfig,
     plan: _ScanPlan,
-    mover: StageMover,
+    mover: _TiltXY,
     *,
     points: list[tuple[float, float]],
     z_range: tuple[float, float],
@@ -1243,30 +1294,26 @@ class _PLTiltCheckWorker(QThread):
         mmc, cfg = self._mmc, self._config
         status = "complete"
         result: TiltResult | None = None
-        center: tuple[float, float] | None = None
-        mover = StageMover(
-            mmc,
-            cfg.sample_stage,
-            take_up_um=cfg.sample_area.take_up_um,
-            approach=cfg.sample_area.approach,
-        )
+        # Set once the check may have moved it.
+        moved: _TiltXY | None = None
         try:
             plan = _plan_scan(mmc, cfg)
             low, high, _ = piezo_z_range(mmc, cfg.piezo_z_stage, self._z_range_fallback)
             mmc.setExposure(cfg.exposure_ms)
+            mover = _TiltXY(mmc, cfg, plan)
             check = _tilt_check(
                 mmc,
                 cfg,
                 plan,
                 mover,
-                points=check_points(plan.sample_x, plan.sample_y, self._pattern),
+                points=mover.points(self._pattern),
                 z_range=(low, high),
                 sweep_step_um=self._sweep_step,
                 integrated_scans=cfg.integrated_scans,
                 progress=self.progressChanged.emit,
                 canceled=self._cancel.is_set,
             )
-            center = plan.sample_center
+            moved = mover
             result = check.run()
         except TiltCheckCanceled:
             status = "canceled"
@@ -1274,12 +1321,12 @@ class _PLTiltCheckWorker(QThread):
             status = "error"
             self.failed.emit(str(exc))
         finally:
-            if center is not None:
+            if moved is not None:
                 try:
-                    mover.move(*center)
+                    moved.go_back()
                 except Exception as exc:
                     # A map must not start around the wrong position.
-                    logger.exception("Could not return the sample stage")
+                    logger.exception("Could not return the XY stage")
                     if status != "error":
                         status = "error"
                         self.failed.emit(str(exc))
@@ -1707,12 +1754,7 @@ class _PLQueueWorker(QThread):
             mmc,
             config,
             plan,
-            StageMover(
-                mmc,
-                config.sample_stage,
-                take_up_um=config.sample_area.take_up_um,
-                approach=config.sample_area.approach,
-            ),
+            _TiltXY(mmc, config, plan),
             points=[plan.sample_center],
             z_range=tilt.piezo_z_range_um,
             sweep_step_um=setup.sweep_step_um,
@@ -2279,6 +2321,9 @@ class PLMappingWidget(QWidget):
         # Last tilt check and what it was made for (see `_tilt_key`).
         self._tilt: tuple[tuple[object, ...], TiltResult] | None = None
         self._tilt_key_pending: tuple[object, ...] = ()
+        # XY stages that must stay put for the last tilt check to apply.
+        self._tilt_xy: dict[str, tuple[float, float]] = {}
+        self._tilt_xy_pending: dict[str, tuple[float, float]] = {}
         # Light with which integration times were found, and the conditions then.
         self._light: tuple[_Conditions, LightState] | None = None
         self._conditions_pending: _Conditions | None = None
@@ -2716,8 +2761,6 @@ class PLMappingWidget(QWidget):
         self.sample_group.setVisible(mode != "piezo_only")
         self.spectro_group.setVisible(not piezo)
         self.piezo_group.setVisible(piezo)
-        # A single piezo scan is too small for the tilt to matter.
-        self.tilt_group.setVisible(mode != "piezo_only")
         self.background_button.setToolTip(
             "Take one background spectrum at the current Spectro position with "
             "the excitation switched off (background number 0)"
@@ -2775,9 +2818,7 @@ class PLMappingWidget(QWidget):
         return config
 
     def _uses_tilt(self) -> bool:
-        return (
-            self.tilt_group.enabled.isChecked() and self.current_mode() != "piezo_only"
-        )
+        return self.tilt_group.enabled.isChecked()
 
     # -------------------------------- actions --------------------------------
 
@@ -3305,6 +3346,7 @@ class PLMappingWidget(QWidget):
         worker.checked.connect(self._on_tilt_checked)
         self._tilt = None
         self._tilt_key_pending = self._tilt_key(config)
+        self._tilt_xy_pending = self._tilt_stage_positions(config)
         self.refresh_stages()
         self.tilt_group.result.setText("Checking…")
         self._start_worker(worker, config, "Tilt check")
@@ -3327,15 +3369,39 @@ class PLMappingWidget(QWidget):
         if self._tilt is None or self._tilt[0] != self._tilt_key(config):
             return None
         result = self._tilt[1]
-        x, y = self._mmc.getXYPosition(config.sample_stage)
-        moved = max(abs(x - result.center_um[0]), abs(y - result.center_um[1]))
+        now = self._tilt_stage_positions(config)
+        if now.keys() != self._tilt_xy.keys():
+            return None
+        for stage, (x, y) in now.items():
+            x0, y0 = self._tilt_xy[stage]
+            if max(abs(x - x0), abs(y - y0)) > POSITION_TOLERANCE_UM:
+                return None
         refocused = abs(self._mmc.getPosition(config.focus_z_stage) - result.focus_z_um)
-        if moved > POSITION_TOLERANCE_UM or refocused > STILL_UM:
+        if refocused > STILL_UM:
             return None
         return result
 
+    def _tilt_stage_positions(
+        self, config: PLMapConfig
+    ) -> dict[str, tuple[float, float]]:
+        """Return where the XY stages are that a tilt check is measured relative to.
+
+        Its plane is in sample-plane positions around them: if one of them moves, the
+        plane no longer matches the sample.  In piezo-only mode that includes the
+        piezo XY stage, which moves the sample.
+        """
+        stages = [config.sample_stage]
+        if not config.moves_sample:
+            stages.append(config.inner_scan()[1])
+        positions: dict[str, tuple[float, float]] = {}
+        for stage in stages:
+            if (xy := _optional_xy(self._mmc, stage)) is not None:
+                positions[stage] = xy
+        return positions
+
     def _on_tilt_checked(self, result: TiltResult) -> None:
         self._tilt = (self._tilt_key_pending, result)
+        self._tilt_xy = self._tilt_xy_pending
         self.tilt_group.result.setText(result.describe())
 
     # -------------------------------- workers --------------------------------
