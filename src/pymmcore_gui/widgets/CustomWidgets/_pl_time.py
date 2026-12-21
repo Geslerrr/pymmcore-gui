@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from pymmcore_gui.widgets.CustomWidgets._pl_tilt import WINDOW_STEPS, coarse_step
+from pymmcore_gui.widgets.CustomWidgets._pl_tilt import (
+    BACK_POSITIONS,
+    WINDOW_STEPS,
+    coarse_step,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -38,7 +42,8 @@ def focus_count(z_range_um: tuple[float, float], step_um: float) -> int:
     Two of them confirm it (see `TiltCheck`).
     """
     span = z_range_um[1] - z_range_um[0]
-    window = min(2 * WINDOW_STEPS * step_um, span)
+    # from BACK_POSITIONS below where it is expected
+    window = min((BACK_POSITIONS + WINDOW_STEPS) * step_um, span)
     return axis_count(window, step_um) + 2
 
 

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from pymmcore_gui.widgets.CustomWidgets._pl_exposure import smooth_spectrum
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
@@ -35,7 +37,18 @@ _WINDOW_WIDTHS = 3.0
 _WINDOW_POINTS_PER_WIDTH = 3.0
 """A window has at least this many positions per half width of the focus peak."""
 _MAX_SLIDES = 3
-"""How often a window follows a focus at its end, before the whole range is swept."""
+"""How often a sweep goes back below its start or on past its end, to follow the
+focus, before the whole range is swept."""
+FALL_POSITIONS = 5
+"""A sweep stops once the signal has been clearly weaker than its best for this many
+positions in a row: the focus is behind it."""
+BACK_POSITIONS = 4
+"""A peak close to the start of a sweep is traced up again from this many positions
+below its best one."""
+_MIN_BAND_PIXELS = 8
+"""A spectrum needs this many pixels to look for the PL peak in it."""
+_BASELINE_PERCENTILE = 10.0
+"""The background of a spectrum is this percentile of its pixels."""
 COARSE_FACTOR = 2
 """The sweep over the whole piezo range has this many times the sweep step."""
 MAX_STEP_UP_UM = 10.0
@@ -111,6 +124,73 @@ def _positions(low: float, high: float, step: float) -> np.ndarray:
     return np.linspace(low, high, steps + 1)
 
 
+def _noise(signal: np.ndarray) -> float:
+    """Return the standard deviation of the noise of a smooth signal."""
+    if signal.size < 3:
+        return 0.0
+    # Second differences are insensitive to the (smooth) shape of a peak.
+    return 1.4826 * float(np.median(np.abs(np.diff(signal, n=2)))) / math.sqrt(6)
+
+
+def _as_spectrum(spectrum: np.ndarray | float) -> np.ndarray:
+    """Return a spectrum as one row: the rows of a camera frame are added up.
+
+    The last axis is the wavelength.  A single number is a spectrum of one pixel.
+    """
+    values = np.asarray(spectrum, dtype=np.float64)
+    if values.ndim == 0:
+        return values.reshape(1)
+    rows: np.ndarray = values.reshape(-1, values.shape[-1]).sum(axis=0)
+    return rows
+
+
+def signal_band(spectrum: np.ndarray | float) -> tuple[int, int] | None:
+    """Return the pixels of the strongest peak of a spectrum: (first, last + 1).
+
+    The band reaches about one full width at half maximum beyond the center of the
+    peak on each side.  None if no peak stands out from the noise.
+    """
+    values = _as_spectrum(spectrum)
+    if values.size < _MIN_BAND_PIXELS:
+        return None
+    # Without hot pixels and cosmic rays.  It starts at pixel 1 of the spectrum.
+    smooth = smooth_spectrum(values)
+    base = float(np.percentile(smooth, _BASELINE_PERCENTILE))
+    top = int(np.argmax(smooth))
+    height = float(smooth[top]) - base
+    if height <= 0 or height < _MIN_CONTRAST * _noise(values):
+        return None
+    half = base + height / 2
+    first, last = top, top
+    while first > 0 and smooth[first - 1] >= half:
+        first -= 1
+    while last < smooth.size - 1 and smooth[last + 1] >= half:
+        last += 1
+    pad = (last - first + 2) // 2  # half the full width at half maximum
+    return max(0, first + 1 - pad), min(values.size, last + 2 + pad)
+
+
+def passed_peak(counts: Sequence[float] | np.ndarray) -> bool:
+    """Return whether a sweep (going up) has passed a peak of the signal.
+
+    That is so once the signal has risen to its best, and has been clearly weaker
+    (by more than half the contrast) for the last `FALL_POSITIONS` positions.  The best
+    must stand out from the noise.  It may be too close to the start of the sweep to
+    find the focus: then the sweep goes back below it (see `TiltCheck`).
+    """
+    signal = np.asarray(counts, dtype=np.float64)
+    best = int(np.argmax(signal))
+    if signal.size - 1 - best < FALL_POSITIONS:
+        return False
+    contrast = float(signal[best] - signal.min())
+    if contrast <= 0 or contrast < _MIN_CONTRAST * _noise(signal):
+        return False
+    weaker = signal[best] - contrast / 2
+    # Without a rise, the signal may just change with time (see `_is_reproducible`).
+    rose = float(signal[: best + 1].min()) < weaker
+    return rose and bool(np.all(signal[-FALL_POSITIONS:] < weaker))
+
+
 @dataclass(frozen=True)
 class FocusPeak:
     """Maximum of the PL signal over a focus sweep."""
@@ -143,8 +223,7 @@ def best_focus(
             "smaller focus sweep step"
         )
     contrast = float(np.ptp(signal))
-    # Second differences are insensitive to the (smooth) shape of the peak.
-    noise = 1.4826 * float(np.median(np.abs(np.diff(signal, n=2)))) / math.sqrt(6)
+    noise = _noise(signal)
     if contrast <= 0 or (require_contrast and contrast < _MIN_CONTRAST * noise):
         raise NoFocusError("No clear maximum of the PL signal: focus by hand first")
     peak = int(np.argmax(signal))
@@ -249,6 +328,10 @@ class TiltResult:
     """By how much moving Focus Z shifted the plane, to center it in the piezo range."""
     not_centered: str = ""
     """Why the plane could not be centered in the piezo range, if it was tried."""
+    signal_band_px: tuple[int, int] | None = None
+    """Pixels (first, last + 1) of the PL peak whose signal was used; None for all."""
+    signal_band_nm: tuple[float, float] | None = None
+    """Shortest and longest wavelength of that band, if they are known."""
 
     def describe(self) -> str:
         """Return a one-line summary for the user."""
@@ -263,6 +346,14 @@ class TiltResult:
                 text += " (centered in the piezo range)"
         if self.not_centered:
             text += f". Not centered in the piezo range: {self.not_centered}"
+        if self.signal_band_nm is not None:
+            shortest, longest = self.signal_band_nm
+            text += f". PL band {shortest:.1f} to {longest:.1f} nm"
+        elif self.signal_band_px is not None:
+            first, end = self.signal_band_px
+            text += f". PL band at pixels {first} to {end - 1}"
+        else:
+            text += ". Whole spectrum used: no clear PL peak where the check started"
         return text
 
     def metadata(self) -> dict[str, Any]:
@@ -279,7 +370,11 @@ class TiltStages:
     move_piezo_z: Callable[[float], None]
     get_focus_z: Callable[[], float]
     move_focus_z: Callable[[float], None]
-    measure: Callable[[], float]
+    measure: Callable[[], np.ndarray | float]
+    """Return the spectrum (or camera frame) at the current positions.
+
+    A single number is a spectrum of one pixel.
+    """
 
 
 _Sweep = tuple[np.ndarray, np.ndarray, FocusPeak]
@@ -289,9 +384,17 @@ _Sweep = tuple[np.ndarray, np.ndarray, FocusPeak]
 class TiltCheck:
     """Measure the best focus at a few positions and fit a plane through them.
 
+    Only the pixels of the PL peak count: the strongest peak of a spectrum taken
+    where the user focused, at the start.  Other light (background, laser, other
+    emission) could put the maximum somewhere else.
+
     The focus is looked for near where it is expected: where the piezo is, or where
     the positions measured so far put it.  Only if it is not found there is the whole
-    piezo range swept, coarsely, and then the maximum finely.
+    piezo range swept, coarsely, and then the maximum finely.  Every sweep goes up,
+    from `BACK_POSITIONS` positions below where the focus is expected, and stops once
+    the signal has passed a peak (see `passed_peak`): little is measured where the
+    signal is low.  A peak close to the start of a sweep is traced up again from
+    `BACK_POSITIONS` below it.
 
     Where the focus is out of reach, the Focus Z stage is moved by a quarter of the
     piezo range and everything is measured again: the position of that stage is never
@@ -320,6 +423,8 @@ class TiltCheck:
         after every `PROGRESS_EVERY` spectra and at the end.
     canceled : Callable[[], bool]
         Whether to stop.
+    wavelengths : Sequence[float] | np.ndarray | None
+        Wavelength of each pixel of a spectrum (nm), if known.
     """
 
     def __init__(
@@ -334,6 +439,7 @@ class TiltCheck:
         focus_sign: int = 1,
         progress: Callable[[int, int], None] = lambda done, total: None,
         canceled: Callable[[], bool] = lambda: False,
+        wavelengths: Sequence[float] | np.ndarray | None = None,
     ) -> None:
         if sweep_step_um <= 0:
             raise ValueError("The focus sweep step must be greater than zero")
@@ -355,6 +461,10 @@ class TiltCheck:
         self._focus_sign = focus_sign
         self._progress = progress
         self._canceled = canceled
+        self._wavelengths = (
+            None if wavelengths is None else np.asarray(wavelengths, dtype=np.float64)
+        )
+        self._band: tuple[int, int] | None = None
         self._done = 0
         self._total = 0
 
@@ -370,6 +480,7 @@ class TiltCheck:
         self._focus_target = focus_start
         self._done = 0
         try:
+            self._band = self._find_band()
             result = self._run(piezo_start, focus_start)
             self._move_piezo(result.plane.z(*self._center))
         except BaseException as exc:
@@ -388,6 +499,8 @@ class TiltCheck:
         start = self._stages.get_piezo_z()
         self._piezo_at = start
         self._hwhm = result.focus_hwhm_um
+        # the same light as when the tilt was checked
+        self._band = result.signal_band_px
         self._done = 0
         self._expect(1)
         expected = result.plane.z(*self._center)
@@ -407,6 +520,44 @@ class TiltCheck:
             refocused_um=(result.refocused_um or 0.0) + shift,
             focus_hwhm_um=self._hwhm,
         )
+
+    def _find_band(self) -> tuple[int, int] | None:
+        """Return the pixels of the PL peak, where the user focused (nothing moves).
+
+        None if the spectrum shows no clear peak: then all pixels are used.
+        """
+        if self._canceled():
+            raise TiltCheckCanceled
+        spectrum = self._stages.measure()
+        self._done += 1
+        self._report()
+        band = signal_band(spectrum)
+        if band is None:
+            logger.info("No clear PL peak in the spectrum: the whole of it is used")
+        return band
+
+    def _band_nm(self) -> tuple[float, float] | None:
+        """Return the shortest and longest wavelength of the PL band, if known."""
+        if self._band is None or self._wavelengths is None:
+            return None
+        first, end = self._band
+        if end > self._wavelengths.size:
+            return None
+        ends = float(self._wavelengths[first]), float(self._wavelengths[end - 1])
+        return min(ends), max(ends)
+
+    def _signal(self, spectrum: np.ndarray | float) -> float:
+        """Return the signal of a spectrum: the counts in the PL band."""
+        values = _as_spectrum(spectrum)
+        if self._band is None:
+            return float(values.sum())
+        first, end = self._band
+        if end > values.size:
+            raise ValueError(
+                f"The spectrum has only {values.size} pixels, but the PL peak was at "
+                f"pixels {first} to {end - 1}. Check the tilt again"
+            )
+        return float(values[first:end].sum())
 
     def _restore(self, piezo_start: float, focus_start: float) -> str:
         """Move the Z stages back. Return what could not be moved."""
@@ -459,6 +610,8 @@ class TiltCheck:
                         focus_z_moved_um=self._focus_target - focus_start,
                         center_um=self._center,
                         focus_hwhm_um=self._hwhm,
+                        signal_band_px=self._band,
+                        signal_band_nm=self._band_nm(),
                     )
                     return self._centered(result, focus_start)
             if direction and out_of_reach != direction:
@@ -637,7 +790,8 @@ class TiltCheck:
     def _find_focus(self, expected: float | None) -> _Sweep:
         """Look for the focus near `expected`, or else over the whole piezo range."""
         if expected is not None:
-            found = self._search_window(expected, self._half_window())
+            half = self._half_window()
+            found = self._search_window(expected, half, below=self._below(half))
             if found is not None:
                 return found
         return self._search_range()
@@ -646,83 +800,137 @@ class TiltCheck:
         """Return the half width of a window in which to look for the focus."""
         return max(WINDOW_STEPS * self._step, _WINDOW_WIDTHS * (self._hwhm or 0.0))
 
+    def _below(self, half: float) -> float:
+        """Return how far below the expected focus a window starts.
+
+        `BACK_POSITIONS` positions: the signal is low further below, and a focus that
+        is lower is traced up again from below it.
+        """
+        return min(half, BACK_POSITIONS * self._window_step(2 * half))
+
     def _window_step(self, width: float) -> float:
         """Return the step of a sweep over a window of `width`."""
         step = max(self._step, (self._hwhm or 0.0) / _WINDOW_POINTS_PER_WIDTH)
         return min(step, MAX_STEP_UP_UM, width / (MIN_SWEEP_POINTS - 1))
 
     def _search_window(
-        self, center: float, half: float, *, require_contrast: bool = True
+        self,
+        center: float,
+        half: float,
+        *,
+        below: float | None = None,
+        require_contrast: bool = True,
     ) -> _Sweep | None:
         """Find the focus in a window around `center`. None if it is not there.
 
-        If the maximum is at an end of the window, the window is moved on in that
-        direction a few times.  A maximum at an end of the piezo range is returned:
-        the focus is out of reach then.
+        The window reaches `half` above `center`, and `below` (else `half`) below it.
+        The sweep stops once it has passed the focus.  If its best position is close
+        to its start, the focus may be below: the sweep goes back below it and traces
+        the peak up again.  If the maximum is at the top, the sweep goes on up.  That is
+        done a few times.  A maximum at an end of the piezo range is returned: the
+        focus is out of reach then.
         """
         low, high = self._low, self._high
-        width = min(2 * half, high - low)
-        start = min(max(center - half, low), high - width)
+        below = half if below is None else below
+        width = min(below + half, high - low)
+        start = min(max(center - below, low), high - width)
         z = _positions(start, start + width, self._window_step(width))
         spacing = float(z[1] - z[0])
         count = z.size - 1
         counts = self._sweep(z)
-        for slide in range(_MAX_SLIDES + 1):
-            try:
-                peak = best_focus(z, counts, require_contrast=require_contrast)
-            except NoFocusError:
-                return None
-            if (
-                peak.edge == 0
-                or (peak.edge < 0 and z[0] <= low + 1e-9)
-                or (peak.edge > 0 and z[-1] >= high - 1e-9)
-            ):
+        z = z[: counts.size]
+        for move in range(_MAX_SLIDES + 1):
+            best = int(np.argmax(counts))
+            # Too few positions to find the focus if the sweep passed a peak close to
+            # its start.  That peak stands out from the noise (see `passed_peak`).
+            short = counts.size < MIN_SWEEP_POINTS
+            peak: FocusPeak | None = None
+            if not short:
+                try:
+                    peak = best_focus(z, counts, require_contrast=require_contrast)
+                except NoFocusError:
+                    return None
+            back = best < BACK_POSITIONS and (short or z[0] > low + 1e-9)
+            on = peak is not None and peak.edge > 0 and z[-1] < high - 1e-9
+            if peak is not None and not (back or on):
                 if peak.edge == 0:
                     self._hwhm = half_width(z, counts)
                 return z, counts, peak
-            if slide == _MAX_SLIDES:
+            if move == _MAX_SLIDES:
                 break
-            if peak.edge > 0:
+            if back:
+                if best == 0:  # the signal only fell: the focus may be far below
+                    first = z[0] - count * spacing
+                else:
+                    first = z[best] - BACK_POSITIONS * spacing
+                first = max(float(first), low)
+                # One sweep up through the whole peak again, rather than a piece
+                # below it, so that a signal that changes with time leaves no seam.
+                # Enough positions to find the focus in, even at the end of the range.
+                top = max(float(z[-1]), first + (MIN_SWEEP_POINTS - 1) * spacing)
+                z = _positions(first, min(top, high), spacing)
+                counts = self._sweep(z, at_least=MIN_SWEEP_POINTS)
+                z = z[: counts.size]
+            else:
                 more = z[-1] + spacing * np.arange(1, count + 1)
                 if more[-1] > high - 1e-9:  # up to the end of the range
                     more = np.append(more[more < high - 1e-9], high)
-                z = np.concatenate([z, more])
-                counts = np.concatenate([counts, self._sweep(more)])
-            else:
-                more = z[0] - spacing * np.arange(count, 0, -1)
-                if more[0] < low + 1e-9:
-                    more = np.insert(more[more > low + 1e-9], 0, low)
-                # up, as all sweeps
-                z = np.concatenate([more, z])
-                counts = np.concatenate([self._sweep(more), counts])
+                found = self._sweep(more, counts)
+                z = np.concatenate([z, more[: found.size]])
+                counts = np.concatenate([counts, found])
         return None
 
     def _search_range(self) -> _Sweep:
         """Find the focus over the whole piezo range: coarsely, then finely."""
         z = _positions(self._low, self._high, self._coarse)
         counts = self._sweep(z)
-        peak = best_focus(z, counts)
-        if peak.edge:
-            return z, counts, peak
-        # The coarse sweep showed a clear maximum: no need to see it again.
+        z = z[: counts.size]
+        peak: FocusPeak | None = None
+        if counts.size < MIN_SWEEP_POINTS:
+            # It stopped early, just past a clear maximum.
+            center = float(z[int(np.argmax(counts))])
+        else:
+            peak = best_focus(z, counts)
+            if peak.edge:
+                return z, counts, peak
+            center = peak.z_um
+        # No need to see the maximum coarsely again.  Trace it finely, from
+        # BACK_POSITIONS below where it may be.
         half = max(
-            2 * self._coarse,
-            WINDOW_STEPS * self._step,
+            BACK_POSITIONS * self._step + self._coarse,
             half_width(z, counts) + self._coarse,
         )
-        found = self._search_window(peak.z_um, half, require_contrast=False)
-        return found or (z, counts, peak)
+        found = self._search_window(center, half, require_contrast=False)
+        if found is not None:
+            return found
+        if peak is None:
+            raise NoFocusError("No clear maximum of the PL signal: focus by hand first")
+        return z, counts, peak
 
-    def _sweep(self, z: np.ndarray) -> np.ndarray:
-        """Return the signal at each position, measured in that order."""
-        return np.array([self._measure(float(position)) for position in z])
+    def _sweep(
+        self, z: np.ndarray, before: np.ndarray | None = None, *, at_least: int = 0
+    ) -> np.ndarray:
+        """Return the signal at each position, measured in that order (up).
+
+        The sweep stops once the signal, measured just after `before`, has passed a
+        peak (see `passed_peak`), and it has `at_least` positions: the positions left
+        are not measured, and fewer values are returned.
+        """
+        earlier = [] if before is None else [float(value) for value in before]
+        counts: list[float] = []
+        for position in z:
+            counts.append(self._measure(float(position)))
+            done = earlier + counts
+            if len(done) >= at_least and passed_peak(done):
+                break
+        return np.array(counts)
 
     def _measure(self, z: float) -> float:
         """Return the signal at a piezo position."""
         if self._canceled():
             raise TiltCheckCanceled
         self._move_piezo(z)
-        counts = self._stages.measure()
+        counts = self._signal(self._stages.measure())
         self._done += 1
         self._report()
         return counts
@@ -739,7 +947,8 @@ class TiltCheck:
 
     def _search_size(self) -> int:
         """Return about how many spectra it takes to find the focus near its place."""
-        width = min(2 * self._half_window(), self._high - self._low)
+        half = self._half_window()
+        width = min(self._below(half) + half, self._high - self._low)
         positions = math.ceil(width / self._window_step(width) - 1e-9) + 1
         return positions + 2  # to confirm it
 

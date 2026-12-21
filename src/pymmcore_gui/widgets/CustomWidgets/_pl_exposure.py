@@ -67,17 +67,26 @@ class FoundExposure:
     power: float | None = None
 
 
+def smooth_spectrum(values: np.ndarray) -> np.ndarray:
+    """Return the 3-pixel median of a spectrum, without its first and last pixel.
+
+    A single hot pixel or cosmic ray is gone from it.  A spectrum of fewer than 3
+    pixels is returned as it is.
+    """
+    values = np.asarray(values, dtype=np.float64).ravel()
+    if values.size < 3:
+        return values
+    a, b, c = values[:-2], values[1:-1], values[2:]
+    return np.maximum(np.minimum(a, b), np.minimum(np.maximum(a, b), c))
+
+
 def peak_level(spectrum: np.ndarray, full_scale: float) -> float:
     """Return the height of the strongest peak as a fraction of the full scale.
 
     The spectrum is smoothed with a 3-pixel median, so a single hot pixel or cosmic
     ray does not count.  The result is 1 or more if the spectrum is saturated.
     """
-    values = np.asarray(spectrum, dtype=np.float64).ravel()
-    if values.size >= 3:
-        a, b, c = values[:-2], values[1:-1], values[2:]
-        values = np.maximum(np.minimum(a, b), np.minimum(np.maximum(a, b), c))
-    return float(values.max()) / full_scale
+    return float(smooth_spectrum(spectrum).max()) / full_scale
 
 
 def format_power(power: float) -> str:

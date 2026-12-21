@@ -16,15 +16,27 @@ from pymmcore_gui.widgets.CustomWidgets._pl_tilt import (
     best_focus,
     check_points,
     fit_plane,
+    passed_peak,
     piezo_z_range,
+    signal_band,
 )
 
 Z_RANGE = (0.0, 100.0)
+RIG_RANGE = (0.0, 20.0)  # of the piezo Z on the microscope
 AXIS = np.array([-10.0, 0.0, 10.0])
+PIXELS = np.arange(1024)
+PL_PIXEL = 300
 
 
 class _Microscope:
-    """A tilted sample, with the PL signal peaking where the piezo has it in focus."""
+    """A tilted sample, with the PL signal peaking where the piezo has it in focus.
+
+    With `spectral`, it measures spectra: a narrow PL peak at `PL_PIXEL`, and broad
+    light that is stronger in total but in focus `other_um` higher.
+    """
+
+    other_um = 20.0
+    other_width = 10.0
 
     def __init__(
         self,
@@ -34,17 +46,21 @@ class _Microscope:
         width: float = 3.0,
         focus_sign: int = 1,
         drift: float = 0.0,
+        spectral: bool = False,
     ) -> None:
         self.height = height
         self.slope = slope
         self.width = width
         self.focus_sign = focus_sign
         self.drift = drift  # per measured spectrum
+        self.spectral = spectral
+        self.rng = np.random.default_rng(0)
         self.xy = (0.0, 0.0)
         self.piezo = 40.0
         self.focus = 1000.0
         self.focus_moves: list[float] = []
         self.measured = 0
+        self.positions: list[float] = []  # of the piezo, at every spectrum
 
     def in_focus(self) -> float:
         """Piezo position that is in focus."""
@@ -53,10 +69,18 @@ class _Microscope:
         moved = self.focus_sign * (self.focus - 1000.0)
         return self.height + tilt - moved + self.drift * self.measured
 
-    def measure(self) -> float:
+    def measure(self) -> Any:
         distance = (self.piezo - self.in_focus()) / self.width
         self.measured += 1
-        return 10_000.0 + 500.0 / (1 + distance**2)
+        self.positions.append(self.piezo)
+        if not self.spectral:
+            return 10_000.0 + 500.0 / (1 + distance**2)
+        shape = np.exp(-(((PIXELS - PL_PIXEL) / 4.0) ** 2) / 2)
+        pl = 2000.0 / (1 + distance**2) * shape
+        other = (self.piezo - self.in_focus() - self.other_um) / self.other_width
+        broad = 300.0 / (1 + other**2) * ((PIXELS >= 600) & (PIXELS < 1000))
+        noise = self.rng.normal(0, 5.0, PIXELS.size)
+        return (1000.0 + pl + broad + noise)[np.newaxis]  # one row of a camera
 
     def move_xy(self, x: float, y: float) -> None:
         self.xy = (x, y)
@@ -165,6 +189,9 @@ def test_tilt_check(pattern: str) -> None:
     assert scope.piezo == pytest.approx(50, abs=0.1)
     assert progress[-1][0] == progress[-1][1]
     assert ("fit error" in result.describe()) == (pattern == "corners_center")
+    # a single number is no spectrum with a peak in it
+    assert result.signal_band_px is None
+    assert "Whole spectrum used" in result.describe()
 
 
 def test_tilt_check_reports_drift() -> None:
@@ -388,7 +415,7 @@ def test_tilt_check_tolerates_an_outlier(spectrum: int) -> None:
     signal = scope.measure
 
     def measure() -> float:
-        counts = signal()
+        counts = float(signal())
         return counts + 5000 if scope.measured == spectrum else counts
 
     scope.measure = measure  # type: ignore[method-assign]
@@ -473,6 +500,126 @@ def test_refocus_without_focus() -> None:
     with pytest.raises(TiltCheckCanceled):
         scope.check(canceled=lambda: scope.measured > 10).refocus(result)
     assert scope.piezo == result.plane.z(0, 0)
+
+
+def test_signal_band() -> None:
+    rng = np.random.default_rng(0)
+    # full width at half maximum: 9.4 pixels
+    peak = 3000.0 * np.exp(-(((PIXELS - PL_PIXEL) / 4.0) ** 2) / 2)
+    frame = (1000.0 + peak + rng.normal(0, 10, PIXELS.size))[np.newaxis]
+    band = signal_band(frame)
+    assert band is not None
+    first, end = band
+    assert first < PL_PIXEL < end
+    # about one full width on either side of the center
+    assert PL_PIXEL - first == pytest.approx(9.4, abs=2)
+    assert end - PL_PIXEL == pytest.approx(9.4, abs=2)
+    # the rows of a camera frame are added up
+    assert signal_band(np.vstack([frame, frame])) == band
+    # a cosmic ray is no peak
+    frame[0, 700] += 50_000
+    assert signal_band(frame) == band
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_signal_band_without_a_peak(seed: int) -> None:
+    noise = np.random.default_rng(seed).normal(1000, 10, PIXELS.size)
+    assert signal_band(noise) is None
+    assert signal_band(np.full(PIXELS.size, 1000.0)) is None
+    assert signal_band(np.ones((1, 3))) is None
+    assert signal_band(1234.5) is None
+
+
+def test_passed_peak() -> None:
+    rise = list(np.linspace(100, 110, 6))
+    assert passed_peak([*rise, 104, 103, 102, 101, 100])
+    # only 4 positions clearly weaker
+    assert not passed_peak([*rise, 106, 104, 103, 102, 101])
+    # even with too few positions to find the focus in: the sweep goes back then
+    assert passed_peak([100, 105, 110, 104, 103, 102, 101, 100])
+    assert not passed_peak([100, 110, 104, 103, 102, 101])  # only 4 after the best
+    assert not passed_peak(np.arange(15.0))  # still rising
+    # falling only: the signal may just change with time
+    assert not passed_peak(np.arange(15.0, 0, -1))
+    for seed in range(5):
+        noise = np.random.default_rng(seed).normal(1000, 10, 30)
+        assert not passed_peak(noise)
+
+
+def _band_scope() -> _Microscope:
+    """PL in focus at 10 µm, other light 8 µm higher, focused by the user."""
+    scope = _Microscope(10.0, (0.2, -0.1), spectral=True)
+    scope.other_um, scope.other_width = 8.0, 3.0
+    scope.piezo = 10.0
+    return scope
+
+
+def test_tilt_check_uses_the_pl_band() -> None:
+    """Other light, in focus elsewhere, does not move the focus."""
+    scope = _band_scope()
+    wavelengths = np.linspace(500.0, 1000.0, PIXELS.size)
+    result = scope.check(z_range=RIG_RANGE, wavelengths=wavelengths).run()
+    assert result.signal_band_px is not None
+    first, end = result.signal_band_px
+    assert first < PL_PIXEL < end
+    assert result.signal_band_nm == pytest.approx(
+        (wavelengths[first], wavelengths[end - 1])
+    )
+    assert f"PL band {wavelengths[first]:.1f}" in result.describe()
+    assert result.plane.z(0, 0) == pytest.approx(10, abs=0.1)
+    assert result.plane.slope_x == pytest.approx(0.2, abs=0.01)
+    assert result.plane.slope_y == pytest.approx(-0.1, abs=0.01)
+
+    # all of the light together is in focus closer to the other light
+    whole = _band_scope()
+    spectrum = whole.measure
+    whole.measure = lambda: float(spectrum().sum())  # type: ignore[method-assign]
+    assert whole.check(z_range=RIG_RANGE).run().plane.z(0, 0) > 12
+
+    # Refocusing uses the same band: no spectrum is taken where it starts.
+    scope.height += 2.0
+    scope.positions.clear()
+    again = scope.check(z_range=RIG_RANGE, wavelengths=wavelengths).refocus(result)
+    assert again.signal_band_px == result.signal_band_px
+    assert again.plane.z(0, 0) == pytest.approx(12, abs=0.1)
+    assert scope.positions[0] != pytest.approx(10)
+
+
+def test_tilt_check_stops_sweeping_past_the_focus() -> None:
+    """The whole piezo range is swept, but not much further than the focus."""
+    scope = _Microscope(5.0, (0.05, -0.05), width=1.0)
+    scope.piezo = 18.0  # far from the focus: nothing is seen around it
+    signal = scope.measure
+    rng = np.random.default_rng(2)
+    scope.measure = lambda: signal() + rng.normal(0, 2.0)  # type: ignore[method-assign]
+    result = scope.check(z_range=RIG_RANGE, sweep_step_um=0.5).run()
+    assert result.plane.z(0, 0) == pytest.approx(5, abs=0.1)
+    assert result.plane.slope_x == pytest.approx(0.05, abs=0.01)
+    assert result.plane.slope_y == pytest.approx(-0.05, abs=0.01)
+    # the window where it started, and around the focus (4 to 6 µm)
+    assert min(p for p in scope.positions if p > 11) >= 15
+    assert max(p for p in scope.positions if p < 15) < 11
+
+
+def test_tilt_check_starts_a_sweep_below_the_expected_focus() -> None:
+    """`BACK_POSITIONS` below it: the signal is low further away."""
+    scope = _Microscope(10.0, width=1.0)
+    scope.piezo = 10.0
+    scope.check(z_range=RIG_RANGE).run()
+    # where it started (to find the PL band), then up from 4 below it
+    assert scope.positions[:3] == [10, 6, 7]
+    assert min(scope.positions) == pytest.approx(6)
+
+
+def test_tilt_check_traces_a_peak_close_to_the_start_again() -> None:
+    """From BACK_POSITIONS below its best position, in one sweep up."""
+    scope = _Microscope(10.0)
+    scope.piezo = 13.0  # the window from 9 µm is best at 10 µm, its second position
+    result = scope.check(z_range=RIG_RANGE).run()
+    assert result.plane.z(0, 0) == pytest.approx(10, abs=0.1)
+    assert scope.positions[1:3] == [9, 10]
+    start = scope.positions.index(6.0)
+    assert scope.positions[start : start + 8] == pytest.approx(np.arange(6, 14.0))
 
 
 def test_tilt_check_needs_a_fine_sweep() -> None:

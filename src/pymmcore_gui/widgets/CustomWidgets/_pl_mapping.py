@@ -874,6 +874,11 @@ def _tilt_check(
     canceled: Callable[[], bool],
 ) -> TiltCheck:
     """Return a tilt check that uses the stages of a map and its spectrometer."""
+    wavelengths: np.ndarray | None = None
+    with suppress(Exception):  # only to name the PL band
+        wavelengths = _wavelength_calibration.wavelength_axis(
+            mmc, int(mmc.getImageWidth())
+        )
     return TiltCheck(
         TiltStages(
             move_xy=mover.move,
@@ -881,7 +886,7 @@ def _tilt_check(
             move_piezo_z=lambda z: move_z(mmc, cfg.piezo_z_stage, z, stepper=False),
             get_focus_z=lambda: float(mmc.getPosition(cfg.focus_z_stage)),
             move_focus_z=lambda z: move_z(mmc, cfg.focus_z_stage, z, stepper=True),
-            measure=lambda: float(_acquire_spectrum(mmc, integrated_scans).sum()),
+            measure=lambda: _acquire_spectrum(mmc, integrated_scans),
         ),
         points=points,
         corners=plan.corners(),
@@ -891,6 +896,7 @@ def _tilt_check(
         focus_sign=focus_direction(mmc, cfg.piezo_z_stage, cfg.focus_z_stage),
         progress=progress,
         canceled=canceled,
+        wavelengths=wavelengths,
     )
 
 
