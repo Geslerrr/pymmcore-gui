@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 import useq
 from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
+from pymmcore_widgets.control._stage_widget import MoveStageButton
 
 from pymmcore_gui import MicroManagerGUI
 from pymmcore_gui._app import EXCEPTION_LOG, ndv_excepthook
@@ -357,6 +358,64 @@ def test_stage_control(
     stage._on_move_requested(0, 5)
     qtbot.waitUntil(lambda: core.getPosition(Z) == 30)
     assert len(shown) == 1
+
+
+def test_held_arrow(
+    qtbot: QtBot,
+    gui: MicroManagerGUI,
+    core: GuardedCore,
+    answer: Callable[[str], list[str]],
+) -> None:
+    """The message takes the mouse release: the arrow must not go on repeating."""
+    stage = gui.get_widget(WidgetAction.STAGE_CONTROL)._stages[Z]
+    stage.setStep(20)
+    up = next(b for b in stage._move_btns.findChildren(MoveStageButton) if b.ymag == 1)
+
+    shown = answer("Cancel")
+    qtbot.mousePress(up, Qt.MouseButton.LeftButton)  # type: ignore [no-untyped-call]
+    qtbot.waitUntil(lambda: len(shown) == 1)
+    assert not up.isDown()
+    qtbot.wait(600)  # it repeats every 100 ms
+    assert len(shown) == 1
+    assert core.getPosition(Z) == 0
+    qtbot.mouseRelease(up, Qt.MouseButton.LeftButton)  # type: ignore [no-untyped-call]
+    assert len(shown) == 1
+
+
+def test_cancel_clears_queued_steps(
+    qtbot: QtBot,
+    gui: MicroManagerGUI,
+    core: GuardedCore,
+    answer: Callable[[str], list[str]],
+) -> None:
+    """Stage Control adds up steps while the stage is busy, refused ones included."""
+    stage = gui.get_widget(WidgetAction.STAGE_CONTROL)._stages[Z]
+    shown = answer("Cancel")
+    with patch.object(core, "deviceBusy", return_value=True):
+        stage._on_move_requested(0, 5)
+        assert core.getPosition(Z) == 5
+        stage._on_move_requested(0, 20)  # aims at 25
+        qtbot.waitUntil(lambda: len(shown) == 1)
+        assert core.getPosition(Z) == 5
+
+        # counted from where the stage is, not from 25
+        stage._on_move_requested(0, 5)
+        assert core.getPosition(Z) == 10
+    qtbot.wait(100)
+    assert len(shown) == 1
+
+
+def test_refusals_from_before_the_answer_are_ignored(
+    gui: MicroManagerGUI, answer: Callable[[str], list[str]]
+) -> None:
+    shown = answer("Cancel")
+    stale = StageMoveRefusedError("stale", retry=lambda: None)
+    gui._on_move_refused(StageMoveRefusedError("first", retry=lambda: None))
+    gui._on_move_refused(stale)
+    assert shown == ["first"]
+
+    gui._on_move_refused(StageMoveRefusedError("later", retry=lambda: None))
+    assert shown == ["first", "later"]
 
 
 def test_saved_position(

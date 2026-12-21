@@ -6,6 +6,7 @@ move made by this program: by a widget, an acquisition, or a script in the conso
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import threading
@@ -33,6 +34,14 @@ _X = f"[x{chr(0xD7)}]"
 _NUMBER = r"(\d+(?:\.\d+)?)"
 _MAGNIFICATION = re.compile(rf"{_NUMBER}\s*{_X}|{_X}\s*{_NUMBER}", re.IGNORECASE)
 
+# numbers refusals in the order they were made, in any thread
+_refusal_numbers = itertools.count()
+
+
+def next_refusal_number() -> int:
+    """Return a number that is higher than that of every refusal made so far."""
+    return next(_refusal_numbers)
+
 
 class StageMoveRefusedError(RuntimeError):
     """Raised in place of a stage move that could damage the objective.
@@ -43,11 +52,17 @@ class StageMoveRefusedError(RuntimeError):
         Why the move was refused.
     retry : Callable[[], object] | None
         Makes the move after all, if the user confirms it. None if they can't.
+
+    Attributes
+    ----------
+    number : int
+        Tells refusals apart by when they were made: a later one has a higher number.
     """
 
     def __init__(self, message: str, retry: Callable[[], object] | None = None) -> None:
         super().__init__(message)
         self.retry = retry
+        self.number = next_refusal_number()
 
 
 class StageGuardSignals(QObject):
@@ -184,6 +199,22 @@ class GuardedCore(CMMCorePlus):
         from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
 
         QStageMoveAccumulator.for_device(stage, self).move_absolute(target)
+
+    def clear_queued_moves(self) -> None:
+        """Forget the steps that Stage Control queued for the protected Z stage.
+
+        Stage Control adds up the steps of a held arrow while the stage is busy, those
+        that were refused included. Make the stage stay where it is instead, so that
+        the next step is counted from there.
+        """
+        from pymmcore_widgets.control._q_stage_controller import QStageMoveAccumulator
+
+        if not (stage := self.protected_z_stage()):
+            return
+        controller = QStageMoveAccumulator.for_device(stage, self)
+        if controller._accum.is_moving:
+            # not up, so it is never refused (and Stop starts a move on some stages)
+            controller.move_absolute(self.getPosition(stage))
 
     def _forget_selected_presets(self) -> None:
         self._selected_presets.clear()
